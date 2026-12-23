@@ -49,6 +49,7 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<"all" | "delivered" | "dead_letter" | "retrying">("all");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -140,6 +141,12 @@ export default function App() {
   const deliveredCount = deliveries.filter((d) => d.status === "delivered").length;
   const deadLetterCount = deliveries.filter((d) => d.status === "dead_letter").length;
   const successRate = totalDeliveries > 0 ? Math.round((deliveredCount / totalDeliveries) * 100) : 0;
+  const retryingCount = deliveries.filter((d) => d.status === "retrying" || d.status === "processing").length;
+  const filteredDeliveries = statusFilter === "all"
+    ? deliveries
+    : statusFilter === "retrying"
+      ? deliveries.filter((d) => d.status === "retrying" || d.status === "processing")
+      : deliveries.filter((d) => d.status === statusFilter);
   const latencies = deliveries.map((d) => d.latency_ms).filter((v): v is number => v !== null);
   const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
 
@@ -204,6 +211,35 @@ export default function App() {
         </div>
       </div>
 
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+        {[
+          { key: "all", label: `All (${totalDeliveries})` },
+          { key: "delivered", label: `Delivered (${deliveredCount})` },
+          { key: "dead_letter", label: `Dead Letter (${deadLetterCount})` },
+          { key: "retrying", label: `Retrying (${retryingCount})` },
+        ].map((tab) => {
+          const active = statusFilter === tab.key;
+          return (
+            <button
+              key={tab.key}
+              onClick={() => setStatusFilter(tab.key as "all" | "delivered" | "dead_letter" | "retrying")}
+              style={{
+                padding: "6px 12px",
+                borderRadius: 999,
+                fontSize: 13,
+                fontWeight: active ? 600 : 400,
+                border: active ? "1px solid #3b82f6" : "1px solid #334155",
+                background: active ? "#1e3a8a" : "#0f172a",
+                color: active ? "#f8fafc" : "#94a3b8",
+                cursor: "pointer",
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {lastUpdated && (
         <div style={{ fontSize: 12, color: "#64748b", marginBottom: 10 }}>
           Last updated: {lastUpdated} • Click any row to inspect payload &amp; retry history
@@ -224,8 +260,8 @@ export default function App() {
 
       {loading ? (
         <p>Loading deliveries...</p>
-      ) : deliveries.length === 0 ? (
-        <p style={{ color: "#9ca3af" }}>No deliveries yet. Click "Send Test Webhook" to trigger one.</p>
+      ) : filteredDeliveries.length === 0 ? (
+        <p style={{ color: "#9ca3af" }}>No deliveries match this filter.</p>
       ) : (
         <div style={{ overflowX: "auto", border: "1px solid #374151", borderRadius: 8 }}>
           <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: 14 }}>
@@ -241,7 +277,7 @@ export default function App() {
               </tr>
             </thead>
             <tbody>
-              {deliveries.map((d) => {
+              {filteredDeliveries.map((d) => {
                 const badge = getStatusBadgeStyle(d.status);
                 return (
                   <tr
