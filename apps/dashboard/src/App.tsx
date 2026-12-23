@@ -136,6 +136,13 @@ export default function App() {
     setAttempts([]);
   }
 
+  const totalDeliveries = deliveries.length;
+  const deliveredCount = deliveries.filter((d) => d.status === "delivered").length;
+  const deadLetterCount = deliveries.filter((d) => d.status === "dead_letter").length;
+  const successRate = totalDeliveries > 0 ? Math.round((deliveredCount / totalDeliveries) * 100) : 0;
+  const latencies = deliveries.map((d) => d.latency_ms).filter((v): v is number => v !== null);
+  const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
+
   useEffect(() => {
     loadDeliveries();
   }, []);
@@ -175,6 +182,25 @@ export default function App() {
           >
             {sending ? "Sending..." : "Send Test Webhook"}
           </button>
+        </div>
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 20 }}>
+        <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
+          <div style={{ fontSize: 12, color: "#94a3b8" }}>Total Deliveries</div>
+          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{totalDeliveries}</div>
+        </div>
+        <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
+          <div style={{ fontSize: 12, color: "#94a3b8" }}>Success Rate</div>
+          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: "#4ade80" }}>{successRate}%</div>
+        </div>
+        <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
+          <div style={{ fontSize: 12, color: "#94a3b8" }}>Avg Latency</div>
+          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{avgLatency} ms</div>
+        </div>
+        <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
+          <div style={{ fontSize: 12, color: "#94a3b8" }}>Dead Letter (DLQ)</div>
+          <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4, color: deadLetterCount > 0 ? "#f87171" : "#f8fafc" }}>{deadLetterCount}</div>
         </div>
       </div>
 
