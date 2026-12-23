@@ -319,6 +319,51 @@ app.get("/api/deliveries", async (_req: Request, res: Response) => {
   }
 });
 
+app.get("/api/deliveries/:deliveryId", async (req: Request, res: Response) => {
+  try {
+    const { deliveryId } = req.params;
+    const evRes = await pool.query(
+      `SELECT
+        e.delivery_id,
+        e.event_id,
+        e.event_type,
+        e.status,
+        e.attempt_count,
+        e.max_attempts,
+        e.payload_redacted,
+        e.headers_redacted,
+        e.payload_bytes,
+        e.next_retry_at,
+        e.received_at,
+        e.delivered_at,
+        e.last_error,
+        ep.url AS target_url
+      FROM webhook_events e
+      JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+      WHERE e.delivery_id = $1`,
+      [deliveryId]
+    );
+    if (evRes.rows.length === 0) {
+      res.status(404).json({ error: "Delivery not found" });
+      return;
+    }
+    const attemptsRes = await pool.query(
+      `SELECT id, attempt_no, http_status, latency_ms, error_message, attempted_at
+       FROM delivery_attempts
+       WHERE delivery_id = $1
+       ORDER BY attempt_no ASC`,
+      [deliveryId]
+    );
+    res.status(200).json({
+      delivery: evRes.rows[0],
+      attempts: attemptsRes.rows,
+    });
+  } catch (err) {
+    console.error("[api/deliveries/:id] error:", err);
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.get("/metrics", (_req: Request, res: Response) => {
   const lines = [
     "# HELP queuepulse_deliveries_attempted_total Total webhook delivery attempts",
