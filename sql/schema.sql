@@ -1,0 +1,92 @@
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+
+CREATE TABLE sources (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id       TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    slug            TEXT NOT NULL UNIQUE,
+    is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    redaction_paths JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE source_secrets (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_id   UUID NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    secret_hash TEXT NOT NULL,
+    version     INT NOT NULL,
+    is_primary  BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at  TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (source_id, version)
+);
+
+CREATE TABLE webhook_endpoints (
+    id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id         TEXT NOT NULL,
+    source_id         UUID NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    url               TEXT NOT NULL,
+    is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+    delivery_mode     TEXT NOT NULL DEFAULT 'fat' CHECK (delivery_mode IN ('fat', 'thin')),
+    circuit_state     TEXT NOT NULL DEFAULT 'closed' CHECK (circuit_state IN ('closed', 'open', 'half_open')),
+    consecutive_fails INT NOT NULL DEFAULT 0,
+    paused_reason     TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE endpoint_secrets (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    endpoint_id UUID NOT NULL REFERENCES webhook_endpoints(id) ON DELETE CASCADE,
+    secret_enc  TEXT NOT NULL,
+    version     INT NOT NULL,
+    is_primary  BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at  TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (endpoint_id, version)
+);
+
+CREATE TABLE webhook_events (
+    delivery_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_id         TEXT NOT NULL,
+    source_id        UUID NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    endpoint_id      UUID NOT NULL REFERENCES webhook_endpoints(id) ON DELETE CASCADE,
+    event_type       TEXT NOT NULL DEFAULT 'generic',
+    idempotency_key  TEXT NOT NULL,
+    payload_redacted JSONB NOT NULL,
+    headers_redacted JSONB NOT NULL DEFAULT '{}'::jsonb,
+    payload_bytes    INT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending', 'processing', 'delivered', 'retrying', 'dead_letter')),
+    attempt_count    INT NOT NULL DEFAULT 0,
+    max_attempts     INT NOT NULL DEFAULT 5,
+    next_retry_at    TIMESTAMPTZ,
+    last_error       TEXT,
+    received_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at     TIMESTAMPTZ,
+    UNIQUE (source_id, endpoint_id, idempotency_key)
+);
+
+CREATE INDEX idx_webhook_events_pending_retry
+    ON webhook_events (status, next_retry_at)
+    WHERE status IN ('pending', 'retrying');
+
+CREATE INDEX idx_webhook_events_endpoint_status
+    ON webhook_events (endpoint_id, status, received_at DESC);
+
+CREATE TABLE delivery_attempts (
+    id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    delivery_id   UUID NOT NULL REFERENCES webhook_events(delivery_id) ON DELETE CASCADE,
+    attempt_no    INT NOT NULL,
+    http_status   INT,
+    latency_ms    INT NOT NULL,
+    error_message TEXT,
+    attempted_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_delivery_attempts_delivery_id
+    ON delivery_attempts (delivery_id, attempt_no);
+
+CREATE INDEX idx_delivery_attempts_attempted_at
+    ON delivery_attempts (attempted_at DESC);

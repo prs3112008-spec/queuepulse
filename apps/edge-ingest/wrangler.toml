@@ -1,0 +1,6 @@
+﻿name = "queuepulse-edge-ingest"
+main = "src/index.ts"
+compatibility_date = "2025-02-01"
+
+[vars]
+MAX_BODY_BYTES = "1048576"

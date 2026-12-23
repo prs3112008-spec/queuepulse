@@ -1,0 +1,14 @@
+﻿node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.wrangler/
+
+# Terraform local state & sensitive files (STRICT)
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform/
+crash.log
