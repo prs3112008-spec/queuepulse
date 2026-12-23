@@ -23,6 +23,141 @@ let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
 let deliveriesFailed = 0;
 
+function computeBackoffSeconds(attemptNo: number): number {
+  // Exponential backoff: 5s, 10s, 20s, 40s... capped at 60s for local testing
+  return Math.min(60, 5 * Math.pow(2, Math.max(0, attemptNo - 1)));
+}
+
+async function performDeliveryAttempt(params: {
+  deliveryId: string;
+  targetUrl: string;
+  payloadStr: string;
+  attemptNo: number;
+  maxAttempts: number;
+}) {
+  const { deliveryId, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
+  const ts = Math.floor(Date.now() / 1000).toString();
+  const ephemeralSecret = crypto.randomBytes(24).toString("base64");
+  const sig = crypto
+    .createHmac("sha256", ephemeralSecret)
+    .update(`${deliveryId}.${ts}.${payloadStr}`)
+    .digest("hex");
+
+  deliveriesAttempted++;
+  const start = Date.now();
+  let httpStatus: number | null = null;
+  let errorMessage: string | null = null;
+
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-queuepulse-delivery-id": deliveryId,
+        "x-queuepulse-timestamp": ts,
+        "x-queuepulse-signature": `v1=${sig}`,
+        "x-queuepulse-attempt": String(attemptNo),
+      },
+      body: payloadStr,
+    });
+    httpStatus = resp.status;
+    if (!resp.ok) {
+      errorMessage = `HTTP ${resp.status}`;
+    }
+  } catch (err) {
+    errorMessage = err instanceof Error ? err.message : String(err);
+  }
+
+  const latencyMs = Date.now() - start;
+  const ok = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
+  if (ok) deliveriesSucceeded++;
+  else deliveriesFailed++;
+
+  await pool.query(
+    `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [deliveryId, attemptNo, httpStatus, latencyMs, errorMessage]
+  );
+
+  if (ok) {
+    await pool.query(
+      `UPDATE webhook_events
+       SET status = 'delivered',
+           attempt_count = $2,
+           last_error = NULL,
+           next_retry_at = NULL,
+           delivered_at = NOW()
+       WHERE delivery_id = $1`,
+      [deliveryId, attemptNo]
+    );
+    return { ok: true, status: "delivered", httpStatus, latencyMs, errorMessage: null };
+  }
+
+  if (attemptNo >= maxAttempts) {
+    await pool.query(
+      `UPDATE webhook_events
+       SET status = 'dead_letter',
+           attempt_count = $2,
+           last_error = $3,
+           next_retry_at = NULL
+       WHERE delivery_id = $1`,
+      [deliveryId, attemptNo, errorMessage]
+    );
+    return { ok: false, status: "dead_letter", httpStatus, latencyMs, errorMessage };
+  }
+
+  const delaySec = computeBackoffSeconds(attemptNo);
+  await pool.query(
+    `UPDATE webhook_events
+     SET status = 'retrying',
+         attempt_count = $2,
+         last_error = $3,
+         next_retry_at = NOW() + make_interval(secs => $4)
+     WHERE delivery_id = $1`,
+    [deliveryId, attemptNo, errorMessage, delaySec]
+  );
+  return { ok: false, status: "retrying", httpStatus, latencyMs, errorMessage, nextRetryInSeconds: delaySec };
+}
+
+let isPolling = false;
+async function processDueRetries() {
+  if (isPolling) return;
+  isPolling = true;
+  try {
+    const due = await pool.query(`
+      SELECT
+        e.delivery_id,
+        e.payload_redacted,
+        e.attempt_count,
+        e.max_attempts,
+        ep.url AS target_url
+      FROM webhook_events e
+      JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+      WHERE e.status = 'retrying'
+        AND e.next_retry_at IS NOT NULL
+        AND e.next_retry_at <= NOW()
+      ORDER BY e.next_retry_at ASC
+      LIMIT 10
+    `);
+
+    for (const row of due.rows) {
+      const nextAttempt = Number(row.attempt_count) + 1;
+      console.log(`[retry-worker] retrying ${row.delivery_id} (attempt ${nextAttempt}/${row.max_attempts})`);
+      await performDeliveryAttempt({
+        deliveryId: row.delivery_id,
+        targetUrl: row.target_url,
+        payloadStr: JSON.stringify(row.payload_redacted),
+        attemptNo: nextAttempt,
+        maxAttempts: Number(row.max_attempts),
+      });
+    }
+  } catch (err) {
+    console.error("[retry-worker] poll error:", err instanceof Error ? err.message : err);
+  } finally {
+    isPolling = false;
+  }
+}
+
 app.get("/health", (_req: Request, res: Response) => {
   res.status(200).json({
     status: "ok",
@@ -32,51 +167,48 @@ app.get("/health", (_req: Request, res: Response) => {
 });
 
 app.get("/health/deps", async (_req: Request, res: Response) => {
-  const result = {
-    postgres: false,
-    redis: false,
-  };
-
-  try {
-    result.postgres = await checkDb();
-  } catch (err) {
+  const result = { postgres: false, redis: false };
+  try { result.postgres = await checkDb(); } catch (err) {
     console.error("[health/deps] postgres error:", err instanceof Error ? err.message : err);
   }
-
-  try {
-    result.redis = await checkRedis();
-  } catch (err) {
+  try { result.redis = await checkRedis(); } catch (err) {
     console.error("[health/deps] redis error:", err instanceof Error ? err.message : err);
   }
-
   const allOk = result.postgres && result.redis;
-  res.status(allOk ? 200 : 503).json({
-    status: allOk ? "ok" : "degraded",
-    deps: result,
-  });
+  res.status(allOk ? 200 : 503).json({ status: allOk ? "ok" : "degraded", deps: result });
 });
 
-// Local dummy target for end-to-end testing
 app.post("/internal/mock-receiver", (req: Request, res: Response) => {
   const sig = req.header("x-queuepulse-signature") ?? "";
   console.log("[mock-receiver] received webhook:", {
     deliveryId: req.header("x-queuepulse-delivery-id"),
+    attempt: req.header("x-queuepulse-attempt"),
     hasSignature: Boolean(sig),
     body: req.body,
   });
   res.status(200).json({ received: true });
 });
 
-// End-to-end test: enqueue -> sign -> deliver -> log attempt in Neon Postgres & Upstash Redis
+// Always fails with HTTP 500 to test retries & Dead-Letter Queue
+app.post("/internal/mock-fail", (req: Request, res: Response) => {
+  console.log("[mock-fail] rejecting webhook:", {
+    deliveryId: req.header("x-queuepulse-delivery-id"),
+    attempt: req.header("x-queuepulse-attempt"),
+  });
+  res.status(500).json({ error: "Simulated downstream failure" });
+});
+
 app.post("/internal/test-enqueue", async (req: Request, res: Response) => {
   try {
+    const simulateFailure = Boolean(req.body?.fail);
+    const maxAttempts = Number.isInteger(req.body?.maxAttempts) ? req.body.maxAttempts : (simulateFailure ? 3 : 5);
     const targetUrl =
       typeof req.body?.targetUrl === "string" && req.body.targetUrl.length > 0
         ? req.body.targetUrl
-        : `http://127.0.0.1:${port}/internal/mock-receiver`;
+        : `http://127.0.0.1:${port}/internal/${simulateFailure ? "mock-fail" : "mock-receiver"}`;
 
     const payload = req.body?.payload ?? {
-      event: "order.created",
+      event: simulateFailure ? "payment.failed_demo" : "order.created",
       orderId: `ord_${Date.now()}`,
       amount: 49900,
     };
@@ -85,7 +217,6 @@ app.post("/internal/test-enqueue", async (req: Request, res: Response) => {
     const idempotencyKey = `test-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
     const eventId = `evt_${crypto.randomBytes(6).toString("hex")}`;
 
-    // 1. Ensure a test source & endpoint exist
     const srcRes = await pool.query(
       `INSERT INTO sources (tenant_id, name, slug)
        VALUES ($1, $2, $3)
@@ -103,93 +234,45 @@ app.post("/internal/test-enqueue", async (req: Request, res: Response) => {
     );
     const endpointId = epRes.rows[0].id;
 
-    // 2. Insert webhook_events row
     const evRes = await pool.query(
       `INSERT INTO webhook_events (
         event_id, source_id, endpoint_id, event_type,
         idempotency_key, payload_redacted, headers_redacted,
-        payload_bytes, status, attempt_count
-      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, 'processing', 1)
+        payload_bytes, status, attempt_count, max_attempts
+      ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, 'processing', 0, $9)
       RETURNING delivery_id`,
       [
         eventId,
         sourceId,
         endpointId,
-        "order.created",
+        payload.event ?? "generic",
         idempotencyKey,
         payloadStr,
         JSON.stringify({ "content-type": "application/json" }),
         payloadBytes,
+        maxAttempts,
       ]
     );
     const deliveryId: string = evRes.rows[0].delivery_id;
 
-    // 3. Push job to Upstash Redis stream/list
     if (redis) {
       await redis.lpush("queuepulse:deliveries", JSON.stringify({ deliveryId, endpointId, targetUrl }));
     }
 
-    // 4. Sign payload (HMAC-SHA256) & deliver
-    const ts = Math.floor(Date.now() / 1000).toString();
-    const ephemeralSecret = crypto.randomBytes(24).toString("base64");
-    const sig = crypto
-      .createHmac("sha256", ephemeralSecret)
-      .update(`${deliveryId}.${ts}.${payloadStr}`)
-      .digest("hex");
+    const outcome = await performDeliveryAttempt({
+      deliveryId,
+      targetUrl,
+      payloadStr,
+      attemptNo: 1,
+      maxAttempts,
+    });
 
-    deliveriesAttempted++;
-    const start = Date.now();
-    let httpStatus: number | null = null;
-    let errorMessage: string | null = null;
-
-    try {
-      const resp = await fetch(targetUrl, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-queuepulse-delivery-id": deliveryId,
-          "x-queuepulse-timestamp": ts,
-          "x-queuepulse-signature": `v1=${sig}`,
-        },
-        body: payloadStr,
-      });
-      httpStatus = resp.status;
-      if (!resp.ok) {
-        errorMessage = `HTTP ${resp.status}`;
-      }
-    } catch (err) {
-      errorMessage = err instanceof Error ? err.message : String(err);
-    }
-
-    const latencyMs = Date.now() - start;
-    const ok = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
-    if (ok) deliveriesSucceeded++;
-    else deliveriesFailed++;
-
-    // 5. Log attempt & update event status
-    await pool.query(
-      `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message)
-       VALUES ($1, 1, $2, $3, $4)`,
-      [deliveryId, httpStatus, latencyMs, errorMessage]
-    );
-
-    await pool.query(
-      `UPDATE webhook_events
-       SET status = $2,
-           last_error = $3,
-           delivered_at = CASE WHEN $2 = 'delivered' THEN NOW() ELSE delivered_at END
-       WHERE delivery_id = $1`,
-      [deliveryId, ok ? "delivered" : "retrying", errorMessage]
-    );
-
-    res.status(ok ? 200 : 502).json({
-      ok,
+    res.status(outcome.ok ? 200 : 202).json({
+      ...outcome,
       deliveryId,
       eventId,
       endpointId,
-      httpStatus,
-      latencyMs,
-      errorMessage,
+      maxAttempts,
     });
   } catch (err) {
     console.error("[test-enqueue] error:", err);
@@ -209,6 +292,8 @@ app.get("/api/deliveries", async (_req: Request, res: Response) => {
         e.event_type,
         e.status,
         e.attempt_count,
+        e.max_attempts,
+        e.next_retry_at,
         e.received_at,
         e.delivered_at,
         e.last_error,
@@ -252,4 +337,5 @@ app.get("/metrics", (_req: Request, res: Response) => {
 
 app.listen(port, () => {
   console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
+  setInterval(processDueRetries, 5000);
 });
