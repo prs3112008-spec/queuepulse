@@ -50,6 +50,8 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<"all" | "delivered" | "dead_letter" | "retrying">("all");
+  const [autoRefresh, setAutoRefresh] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -142,17 +144,35 @@ export default function App() {
   const deadLetterCount = deliveries.filter((d) => d.status === "dead_letter").length;
   const successRate = totalDeliveries > 0 ? Math.round((deliveredCount / totalDeliveries) * 100) : 0;
   const retryingCount = deliveries.filter((d) => d.status === "retrying" || d.status === "processing").length;
-  const filteredDeliveries = statusFilter === "all"
-    ? deliveries
-    : statusFilter === "retrying"
-      ? deliveries.filter((d) => d.status === "retrying" || d.status === "processing")
-      : deliveries.filter((d) => d.status === statusFilter);
+  const q = searchQuery.trim().toLowerCase();
+  const filteredDeliveries = deliveries.filter((d) => {
+    const matchesStatus = statusFilter === "all"
+      ? true
+      : statusFilter === "retrying"
+        ? d.status === "retrying" || d.status === "processing"
+        : d.status === statusFilter;
+    if (!matchesStatus) return false;
+    if (!q) return true;
+    return (
+      d.event_id.toLowerCase().includes(q) ||
+      d.event_type.toLowerCase().includes(q) ||
+      d.target_url.toLowerCase().includes(q)
+    );
+  });
   const latencies = deliveries.map((d) => d.latency_ms).filter((v): v is number => v !== null);
   const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
 
   useEffect(() => {
     loadDeliveries();
   }, []);
+
+  useEffect(() => {
+    if (!autoRefresh) return;
+    const id = setInterval(() => {
+      loadDeliveries(false);
+    }, 5000);
+    return () => clearInterval(id);
+  }, [autoRefresh]);
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1080, margin: "0 auto", padding: "32px 20px" }}>
@@ -161,7 +181,20 @@ export default function App() {
           <h1 style={{ margin: 0, fontSize: 28 }}>QueuePulse</h1>
           <p style={{ margin: "4px 0 0", color: "#9ca3af" }}>Webhook Delivery Observability Dashboard</p>
         </div>
-        <div style={{ display: "flex", gap: 10 }}>
+        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+          <button
+            onClick={() => setAutoRefresh((prev) => !prev)}
+            style={{
+              padding: "8px 14px",
+              borderRadius: 6,
+              border: autoRefresh ? "1px solid #22c55e" : "1px solid #374151",
+              background: autoRefresh ? "#052e16" : "#1f2937",
+              color: autoRefresh ? "#4ade80" : "#9ca3af",
+              cursor: "pointer",
+            }}
+          >
+            {autoRefresh ? "Auto: ON (5s)" : "Auto: OFF"}
+          </button>
           <button
             onClick={() => loadDeliveries(true)} disabled={refreshing}
             style={{
@@ -211,7 +244,7 @@ export default function App() {
         </div>
       </div>
 
-      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         {[
           { key: "all", label: `All (${totalDeliveries})` },
           { key: "delivered", label: `Delivered (${deliveredCount})` },
@@ -238,6 +271,23 @@ export default function App() {
             </button>
           );
         })}
+        </div>
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search event ID, type, or URL..."
+          style={{
+            padding: "6px 12px",
+            borderRadius: 6,
+            border: "1px solid #334155",
+            background: "#0f172a",
+            color: "#f8fafc",
+            fontSize: 13,
+            minWidth: 240,
+            outline: "none",
+          }}
+        />
       </div>
 
       {lastUpdated && (
