@@ -8,6 +8,16 @@ const app = express();
 const port = Number(process.env.PORT ?? 4000);
 
 app.use(express.json());
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  if (req.method === "OPTIONS") {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
 
 let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
@@ -187,6 +197,40 @@ app.post("/internal/test-enqueue", async (req: Request, res: Response) => {
       ok: false,
       error: err instanceof Error ? err.message : String(err),
     });
+  }
+});
+
+app.get("/api/deliveries", async (_req: Request, res: Response) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        e.delivery_id,
+        e.event_id,
+        e.event_type,
+        e.status,
+        e.attempt_count,
+        e.received_at,
+        e.delivered_at,
+        e.last_error,
+        ep.url AS target_url,
+        a.http_status,
+        a.latency_ms
+      FROM webhook_events e
+      JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+      LEFT JOIN LATERAL (
+        SELECT http_status, latency_ms
+        FROM delivery_attempts da
+        WHERE da.delivery_id = e.delivery_id
+        ORDER BY da.attempt_no DESC
+        LIMIT 1
+      ) a ON true
+      ORDER BY e.received_at DESC
+      LIMIT 25
+    `);
+    res.status(200).json({ deliveries: result.rows });
+  } catch (err) {
+    console.error("[api/deliveries] error:", err);
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
