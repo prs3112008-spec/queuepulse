@@ -364,6 +364,56 @@ app.get("/api/deliveries/:deliveryId", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/api/deliveries/:deliveryId/replay", async (req: Request, res: Response) => {
+  try {
+    const { deliveryId } = req.params;
+    const evRes = await pool.query(
+      `SELECT
+        e.delivery_id,
+        e.payload_redacted,
+        e.attempt_count,
+        e.max_attempts,
+        ep.url AS target_url
+      FROM webhook_events e
+      JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+      WHERE e.delivery_id = $1`,
+      [deliveryId]
+    );
+    if (evRes.rows.length === 0) {
+      res.status(404).json({ error: "Delivery not found" });
+      return;
+    }
+
+    const row = evRes.rows[0];
+    const nextAttempt = Number(row.attempt_count) + 1;
+    const newMaxAttempts = Math.max(Number(row.max_attempts), nextAttempt);
+
+    await pool.query(
+      `UPDATE webhook_events
+       SET status = 'processing', max_attempts = $2, next_retry_at = NULL
+       WHERE delivery_id = $1`,
+      [deliveryId, newMaxAttempts]
+    );
+
+    const outcome = await performDeliveryAttempt({
+      deliveryId: row.delivery_id,
+      targetUrl: row.target_url,
+      payloadStr: JSON.stringify(row.payload_redacted),
+      attemptNo: nextAttempt,
+      maxAttempts: newMaxAttempts,
+    });
+
+    res.status(outcome.ok ? 200 : 202).json({
+      ...outcome,
+      deliveryId,
+      attemptNo: nextAttempt,
+    });
+  } catch (err) {
+    console.error("[api/deliveries/:id/replay] error:", err);
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.get("/metrics", (_req: Request, res: Response) => {
   const lines = [
     "# HELP queuepulse_deliveries_attempted_total Total webhook delivery attempts",

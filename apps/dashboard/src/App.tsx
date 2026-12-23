@@ -56,6 +56,7 @@ export default function App() {
   const [detail, setDetail] = useState<DeliveryDetail | null>(null);
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [replaying, setReplaying] = useState(false);
 
   async function loadDeliveries(showSpinner = false) {
     try {
@@ -108,6 +109,24 @@ export default function App() {
       setError(err instanceof Error ? err.message : "Failed to load delivery details");
     } finally {
       setDetailLoading(false);
+    }
+  }
+
+  async function replayDelivery(deliveryId: string) {
+    try {
+      setReplaying(true);
+      setError(null);
+      const res = await fetch(`${API_BASE}/api/deliveries/${deliveryId}/replay`, {
+        method: "POST",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await Promise.all([loadDeliveries(false), openDetail(deliveryId)]);
+      setNotice("Webhook replayed!");
+      setTimeout(() => setNotice(null), 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to replay webhook");
+    } finally {
+      setReplaying(false);
     }
   }
 
@@ -267,8 +286,24 @@ export default function App() {
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
               <h2 style={{ margin: 0, fontSize: 18 }}>Delivery Details</h2>
-              <button
-                onClick={closeDetail}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  onClick={() => replayDelivery(selectedId)}
+                  disabled={replaying || detailLoading}
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #2563eb",
+                    background: replaying ? "#1e3a8a" : "#2563eb",
+                    color: "#f8fafc",
+                    cursor: replaying ? "not-allowed" : "pointer",
+                    fontSize: 13,
+                  }}
+                >
+                  {replaying ? "Replaying..." : "Replay"}
+                </button>
+                <button
+                  onClick={closeDetail}
                 style={{
                   padding: "4px 10px",
                   borderRadius: 6,
@@ -278,8 +313,9 @@ export default function App() {
                   cursor: "pointer",
                 }}
               >
-                Close
-              </button>
+                  Close
+                </button>
+              </div>
             </div>
 
             {detailLoading || !detail ? (
