@@ -69,8 +69,15 @@ export async function verifyWebhookSignature(
   rawBody: Uint8Array,
   toleranceSeconds = 300
 ): Promise<boolean> {
+  if (
+    !/^\d+$/.test(headers.webhookTimestamp) ||
+    !headers.webhookId ||
+    !headers.webhookSignature
+  ) {
+    return false;
+  }
   const ts = Number(headers.webhookTimestamp);
-  if (!Number.isFinite(ts) || !headers.webhookId || !headers.webhookSignature) {
+  if (!Number.isSafeInteger(ts)) {
     return false;
   }
 

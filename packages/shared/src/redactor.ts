@@ -6,6 +6,8 @@ const SENSITIVE_HEADERS = new Set([
   "x-api-key",
 ]);
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export function redactHeaders(
   headers: Record<string, string>
 ): Record<string, string> {
@@ -29,19 +31,28 @@ export function redactJsonPaths(
     const cleanPath = rawPath.replace(/^\$\.?/, "");
     if (!cleanPath) continue;
     const keys = cleanPath.split(".");
+    if (keys.some((k) => FORBIDDEN_KEYS.has(k))) continue;
+
     let cursor: Record<string, unknown> = cloned;
+    let found = true;
 
     for (let i = 0; i < keys.length - 1; i++) {
-      const next = cursor[keys[i]];
+      const key = keys[i];
+      if (!Object.prototype.hasOwnProperty.call(cursor, key)) {
+        found = false;
+        break;
+      }
+      const next = cursor[key];
       if (!next || typeof next !== "object") {
-        cursor = {} as Record<string, unknown>;
+        found = false;
         break;
       }
       cursor = next as Record<string, unknown>;
     }
 
+    if (!found) continue;
     const lastKey = keys[keys.length - 1];
-    if (lastKey in cursor) {
+    if (Object.prototype.hasOwnProperty.call(cursor, lastKey)) {
       cursor[lastKey] = "[REDACTED]";
     }
   }
