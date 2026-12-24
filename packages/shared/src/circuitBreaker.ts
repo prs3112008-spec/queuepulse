@@ -27,6 +27,14 @@ export interface CircuitTransitionResult {
   next: CircuitBreakerSnapshot;
 }
 
+export type ManualReplayCheckResult =
+  | { allowed: true }
+  | { allowed: false; retryAt: Date; message: string };
+
+export interface CircuitAfterDeliveryOptions {
+  isManualBypass?: boolean;
+}
+
 export function isCircuitBreakerFailure(httpStatus: number | null): boolean {
   if (httpStatus === null) return true; // Network, DNS, or timeout error
   if (httpStatus === 408) return true;  // Request Timeout
@@ -55,10 +63,31 @@ export function computeCircuitPreflight(
   return { action: "probe" };
 }
 
+export function evaluateManualReplay(
+  snapshot: CircuitBreakerSnapshot,
+  now: Date = new Date(),
+  force = false
+): ManualReplayCheckResult {
+  if (
+    !force &&
+    snapshot.circuitState === "open" &&
+    snapshot.nextProbeAt &&
+    now.getTime() < snapshot.nextProbeAt.getTime()
+  ) {
+    return {
+      allowed: false,
+      retryAt: snapshot.nextProbeAt,
+      message: `Endpoint circuit is paused until ${snapshot.nextProbeAt.toISOString()}. Click Reset Circuit first or pass force=true to bypass.`,
+    };
+  }
+  return { allowed: true };
+}
+
 export function computeCircuitAfterDelivery(
   snapshot: CircuitBreakerSnapshot,
   outcome: DeliveryOutcomeInput,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: CircuitAfterDeliveryOptions = {}
 ): CircuitTransitionResult {
   if (outcome.ok) {
     if (snapshot.circuitState === "closed" && snapshot.consecutiveFailures === 0) {
@@ -95,6 +124,12 @@ export function computeCircuitAfterDelivery(
         },
       };
     }
+    return { shouldUpdateDb: false, next: snapshot };
+  }
+
+  if (options.isManualBypass && snapshot.circuitState === "open") {
+    // Forced manual replay while already open: do not inflate consecutiveFailures
+    // or extend the existing cooldown timestamp endlessly.
     return { shouldUpdateDb: false, next: snapshot };
   }
 

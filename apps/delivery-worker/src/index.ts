@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   computeCircuitAfterDelivery,
   computeCircuitPreflight,
+  evaluateManualReplay,
   type CircuitBreakerSnapshot,
   type CircuitState,
 } from "@queuepulse/shared";
@@ -180,13 +181,14 @@ async function performDeliveryAttempt(params: {
   deliveryId: string;
   endpointId?: string;
   circuitSnapshot?: CircuitBreakerSnapshot;
+  isManualBypass?: boolean;
   targetUrl: string;
   payloadStr: string;
   attemptNo: number;
   maxAttempts: number;
   signingSecret?: string | null;
 }) {
-  const { deliveryId, endpointId, circuitSnapshot, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
+  const { deliveryId, endpointId, circuitSnapshot, isManualBypass, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
   const ts = Math.floor(Date.now() / 1000).toString();
   const signingKey = params.signingSecret || crypto.randomBytes(24).toString("base64");
   const sig = crypto
@@ -261,7 +263,8 @@ async function performDeliveryAttempt(params: {
     const transition = computeCircuitAfterDelivery(
       circuitSnapshot,
       { ok, httpStatus, errorMessage },
-      new Date()
+      new Date(),
+      { isManualBypass }
     );
     if (transition.shouldUpdateDb) {
       const next = transition.next;
@@ -870,13 +873,24 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
     }
 
     const row = evRes.rows[0];
+    const circuitSnapshot = toCircuitSnapshot(row);
+    const force = req.query.force === "true";
+    const replayCheck = evaluateManualReplay(circuitSnapshot, new Date(), force);
+    if (!replayCheck.allowed) {
+      res.status(409).json({
+        error: replayCheck.message,
+        circuitState: circuitSnapshot.circuitState,
+        circuitNextProbeAt: replayCheck.retryAt.toISOString(),
+      });
+      return;
+    }
+
     const nextAttempt = Number(row.attempt_count) + 1;
     const newMaxAttempts = Math.max(Number(row.max_attempts), nextAttempt);
     const signingSecret =
       typeof row.secret_enc === "string"
         ? decryptEndpointSecret(row.secret_enc, sessionSecret)
         : null;
-    const circuitSnapshot = toCircuitSnapshot(row);
 
     await pool.query(
       `UPDATE webhook_events
@@ -889,6 +903,7 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
       deliveryId: row.delivery_id,
       endpointId: String(row.endpoint_id),
       circuitSnapshot,
+      isManualBypass: force && circuitSnapshot.circuitState === "open",
       targetUrl: row.target_url,
       payloadStr: JSON.stringify(row.payload_redacted),
       attemptNo: nextAttempt,

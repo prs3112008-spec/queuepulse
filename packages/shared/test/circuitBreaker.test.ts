@@ -4,6 +4,7 @@ import {
   isCircuitBreakerFailure,
   computeCircuitPreflight,
   computeCircuitAfterDelivery,
+  evaluateManualReplay,
   type CircuitBreakerSnapshot,
 } from "../src/index.js";
 
@@ -215,5 +216,75 @@ describe("circuitBreaker", () => {
     assert.equal(res.next.circuitState, "closed");
     assert.equal(res.next.consecutiveFailures, 0);
     assert.equal(res.next.lastErrorReason, null);
+  });
+
+  it("blocks manual replay while open before nextProbeAt unless force=true", () => {
+    const nextProbeAt = new Date("2026-01-01T00:05:00Z");
+    const openSnap = makeSnapshot({
+      circuitState: "open",
+      consecutiveFailures: 5,
+      openedAt: new Date("2026-01-01T00:04:00Z"),
+      nextProbeAt,
+    });
+
+    const blocked = evaluateManualReplay(openSnap, new Date("2026-01-01T00:04:30Z"), false);
+    assert.equal(blocked.allowed, false);
+    if (!blocked.allowed) {
+      assert.deepEqual(blocked.retryAt, nextProbeAt);
+      assert.match(blocked.message, /2026-01-01T00:05:00\.000Z/);
+      assert.match(blocked.message, /force=true/);
+    }
+
+    assert.deepEqual(
+      evaluateManualReplay(openSnap, new Date("2026-01-01T00:04:30Z"), true),
+      { allowed: true }
+    );
+    assert.deepEqual(
+      evaluateManualReplay(openSnap, new Date("2026-01-01T00:05:00Z"), false),
+      { allowed: true }
+    );
+    assert.deepEqual(
+      evaluateManualReplay(makeSnapshot({ circuitState: "closed" }), new Date("2026-01-01T00:04:30Z"), false),
+      { allowed: true }
+    );
+    assert.deepEqual(
+      evaluateManualReplay(makeSnapshot({ circuitState: "half_open" }), new Date("2026-01-01T00:04:30Z"), false),
+      { allowed: true }
+    );
+  });
+
+  it("does not inflate failures or extend cooldown on forced manual replay failure, but closes on success", () => {
+    const openedAt = new Date("2026-01-01T00:04:00Z");
+    const nextProbeAt = new Date("2026-01-01T00:05:00Z");
+    const openSnap = makeSnapshot({
+      circuitState: "open",
+      consecutiveFailures: 5,
+      cooldownSeconds: 60,
+      openedAt,
+      nextProbeAt,
+      lastFailureAt: openedAt,
+      lastErrorReason: "HTTP 500",
+    });
+
+    const failBypass = computeCircuitAfterDelivery(
+      openSnap,
+      { ok: false, httpStatus: 500, errorMessage: "HTTP 500" },
+      new Date("2026-01-01T00:04:45Z"),
+      { isManualBypass: true }
+    );
+    assert.equal(failBypass.shouldUpdateDb, false);
+    assert.equal(failBypass.next.consecutiveFailures, 5);
+    assert.deepEqual(failBypass.next.nextProbeAt, nextProbeAt);
+
+    const okBypass = computeCircuitAfterDelivery(
+      openSnap,
+      { ok: true, httpStatus: 200, errorMessage: null },
+      new Date("2026-01-01T00:04:45Z"),
+      { isManualBypass: true }
+    );
+    assert.equal(okBypass.shouldUpdateDb, true);
+    assert.equal(okBypass.next.circuitState, "closed");
+    assert.equal(okBypass.next.consecutiveFailures, 0);
+    assert.equal(okBypass.next.nextProbeAt, null);
   });
 });

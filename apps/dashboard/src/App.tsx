@@ -166,6 +166,7 @@ export default function App() {
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [replayError, setReplayError] = useState<string | null>(null);
   const [replaying, setReplaying] = useState(false);
 
   const isDemo = role === "demo";
@@ -178,6 +179,7 @@ export default function App() {
     setDetail(null);
     setAttempts([]);
     setDetailError(null);
+    setReplayError(null);
     setAutoRefresh(false);
     setError(null);
     setEndpointsError(null);
@@ -321,6 +323,7 @@ export default function App() {
     setDetail(null);
     setAttempts([]);
     setDetailError(null);
+    setReplayError(null);
     setDetailLoading(true);
     try {
       const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}`, {
@@ -345,7 +348,7 @@ export default function App() {
     if (!token || isDemo) return;
     try {
       setReplaying(true);
-      setError(null);
+      setReplayError(null);
       const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}/replay`, {
         method: "POST",
         headers: buildHeaders(token),
@@ -355,15 +358,25 @@ export default function App() {
         return;
       }
       if (res.status === 403) {
-        setError("Read-only demo mode cannot replay deliveries.");
+        setReplayError("Read-only demo mode cannot replay deliveries.");
         return;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (res.status === 409) {
+        const data = await res.json().catch(() => ({}));
+        setReplayError(
+          data.error ?? "Endpoint circuit is paused. Click Reset Circuit first or pass force=true to bypass."
+        );
+        return;
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
       await Promise.all([loadDeliveries(false, token), openDetail(deliveryId, token)]);
       setNotice("Webhook replayed!");
       setTimeout(() => setNotice(null), 2500);
     } catch (err) {
-      setError(formatFetchError(err, "Failed to replay webhook"));
+      setReplayError(formatFetchError(err, "Failed to replay webhook"));
     } finally {
       setReplaying(false);
     }
@@ -374,6 +387,7 @@ export default function App() {
     setDetail(null);
     setAttempts([]);
     setDetailError(null);
+    setReplayError(null);
   }
 
   async function handleAdminLogin(e: FormEvent) {
@@ -1300,6 +1314,24 @@ export default function App() {
                 </button>
               </div>
             </div>
+
+            {replayError && (
+              <div
+                role="alert"
+                style={{
+                  padding: "10px 12px",
+                  marginBottom: 14,
+                  borderRadius: 6,
+                  background: "#451a03",
+                  border: "1px solid #b45309",
+                  color: "#fde68a",
+                  fontSize: 13,
+                  lineHeight: 1.5,
+                }}
+              >
+                {replayError}
+              </div>
+            )}
 
             {detailLoading ? (
               <p style={{ color: "#9ca3af" }}>Loading details...</p>
