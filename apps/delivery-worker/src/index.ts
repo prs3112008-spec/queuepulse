@@ -4,6 +4,9 @@ import express, { type Request, type Response, type NextFunction } from "express
 import helmet from "helmet";
 import { z } from "zod";
 import {
+  DEFAULT_RATE_LIMIT_RPM,
+  MIN_RATE_LIMIT_RPM,
+  MAX_RATE_LIMIT_RPM,
   classifyDeliveryResponse,
   computeCircuitAfterDelivery,
   computeCircuitPreflight,
@@ -16,6 +19,7 @@ import {
 } from "@queuepulse/shared";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
+import { createEndpointRateLimiter } from "./rateLimiter.js";
 import {
   createAuth,
   generateApiKey,
@@ -61,6 +65,10 @@ const auth = createAuth({
   adminPassword: parsedEnv.data.ADMIN_PASSWORD,
   sessionSecret,
   demoModeEnabled: parsedEnv.data.DEMO_MODE_ENABLED === "true",
+});
+const endpointRateLimiter = createEndpointRateLimiter({
+  redisUrl: parsedEnv.data.UPSTASH_REDIS_REST_URL,
+  redisToken: parsedEnv.data.UPSTASH_REDIS_REST_TOKEN,
 });
 
 const SOURCE_SLUG_RE = /^[a-z0-9-]{2,64}$/;
@@ -115,7 +123,7 @@ app.use((req, res, next) => {
   res.vary("Origin");
   if (origin && isAllowed) {
     res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
   }
 
@@ -393,6 +401,7 @@ async function processDueRetries(): Promise<number> {
          e.attempt_count,
          e.max_attempts,
          ep.url AS target_url,
+         ep.rate_limit_rpm,
          ep.circuit_state,
          ep.consecutive_failures,
          ep.circuit_failure_threshold,
@@ -444,6 +453,30 @@ async function processDueRetries(): Promise<number> {
                  next_retry_at = $2
              WHERE delivery_id = $1`,
             [row.delivery_id, preflight.rescheduleAt]
+          );
+          continue;
+        }
+
+        const limitRpm = Number(row.rate_limit_rpm ?? DEFAULT_RATE_LIMIT_RPM);
+        const rl = await endpointRateLimiter.checkEndpointRateLimit(endpointId, limitRpm);
+        if (!rl.allowed) {
+          const jitterMs = Math.floor(Math.random() * 1_000);
+          const rescheduleAt = new Date(rl.retryAtMs + jitterMs);
+          await pool.query(
+            `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message, outcome)
+             VALUES ($1, $2, NULL, 0, $3, 'rate_limited')`,
+            [
+              row.delivery_id,
+              Number(row.attempt_count),
+              `Rate limit exceeded (${limitRpm} req/min); rescheduled`,
+            ]
+          );
+          await pool.query(
+            `UPDATE webhook_events
+             SET status = CASE WHEN attempt_count = 0 THEN 'pending' ELSE 'retrying' END,
+                 next_retry_at = $2
+             WHERE delivery_id = $1`,
+            [row.delivery_id, rescheduleAt]
           );
           continue;
         }
@@ -517,6 +550,7 @@ app.get("/", (_req: Request, res: Response) => {
   res.status(200).json({
     service: "queuepulse-delivery-worker",
     status: "ok",
+    rateLimiterMode: endpointRateLimiter.mode,
   });
 });
 
@@ -524,6 +558,7 @@ app.get("/health", (_req: Request, res: Response) => {
   res.status(200).json({
     status: "ok",
     service: "queuepulse-delivery-worker",
+    rateLimiterMode: endpointRateLimiter.mode,
     uptimeSeconds: Math.floor(process.uptime()),
   });
 });
@@ -885,6 +920,7 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
         e.attempt_count,
         e.max_attempts,
         ep.url AS target_url,
+        ep.rate_limit_rpm,
         ep.circuit_state,
         ep.consecutive_failures,
         ep.circuit_failure_threshold,
@@ -923,6 +959,20 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
         circuitNextProbeAt: replayCheck.retryAt.toISOString(),
       });
       return;
+    }
+
+    if (!force) {
+      const limitRpm = Number(row.rate_limit_rpm ?? DEFAULT_RATE_LIMIT_RPM);
+      const rl = await endpointRateLimiter.checkEndpointRateLimit(String(row.endpoint_id), limitRpm);
+      if (!rl.allowed) {
+        const retryAfterSec = Math.max(1, Math.ceil(rl.retryAfterMs / 1_000));
+        res.setHeader("Retry-After", String(retryAfterSec));
+        res.status(429).json({
+          error: `Endpoint rate limit exceeded (${limitRpm} req/min). Retry in ${retryAfterSec}s or pass force=true to bypass.`,
+          retryAfterSeconds: retryAfterSec,
+        });
+        return;
+      }
     }
 
     const nextAttempt = Number(row.attempt_count) + 1;
@@ -991,6 +1041,10 @@ const endpointStatusSchema = z.object({
   isActive: z.boolean(),
 });
 
+const endpointRateLimitSchema = z.object({
+  rateLimitRpm: z.coerce.number().int().min(MIN_RATE_LIMIT_RPM).max(MAX_RATE_LIMIT_RPM),
+});
+
 app.get("/api/sources", auth.requireAuth, async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
@@ -1018,6 +1072,7 @@ app.get("/api/sources", auth.requireAuth, async (_req: Request, res: Response) =
               'circuit_next_probe_at', ep.circuit_next_probe_at,
               'last_failure_at', ep.last_failure_at,
               'last_error_reason', ep.last_error_reason,
+              'rate_limit_rpm', ep.rate_limit_rpm,
               'created_at', ep.created_at,
               'updated_at', ep.updated_at
             )
@@ -1055,6 +1110,7 @@ app.get("/api/endpoints", auth.requireAuth, async (_req: Request, res: Response)
         ep.circuit_next_probe_at,
         ep.last_failure_at,
         ep.last_error_reason,
+        ep.rate_limit_rpm,
         ep.created_at,
         ep.updated_at
       FROM webhook_endpoints ep
@@ -1073,6 +1129,49 @@ app.get("/api/endpoints", auth.requireAuth, async (_req: Request, res: Response)
     res.status(500).json({ error: "Failed to load endpoints" });
   }
 });
+
+app.patch(
+  "/api/endpoints/:endpointId/rate-limit",
+  auth.requireAuth,
+  auth.requireAdmin,
+  mutationLimiter,
+  async (req: Request, res: Response) => {
+    const { endpointId } = req.params;
+    if (!UUID_RE.test(endpointId)) {
+      res.status(400).json({ error: "Invalid endpointId" });
+      return;
+    }
+    const parsed = endpointRateLimitSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: `rateLimitRpm must be an integer between ${MIN_RATE_LIMIT_RPM} and ${MAX_RATE_LIMIT_RPM}`,
+      });
+      return;
+    }
+    try {
+      const updated = await pool.query(
+        `UPDATE webhook_endpoints
+         SET rate_limit_rpm = $2,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, rate_limit_rpm`,
+        [endpointId, parsed.data.rateLimitRpm]
+      );
+      if (updated.rows.length === 0) {
+        res.status(404).json({ error: "Endpoint not found" });
+        return;
+      }
+      res.status(200).json({
+        ok: true,
+        endpointId: String(updated.rows[0].id),
+        rateLimitRpm: Number(updated.rows[0].rate_limit_rpm),
+      });
+    } catch (err) {
+      console.error("[api/endpoints/:id/rate-limit] error:", err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Failed to update rate limit" });
+    }
+  }
+);
 
 app.post(
   "/api/endpoints/:endpointId/reset-circuit",

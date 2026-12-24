@@ -49,6 +49,7 @@ interface EndpointHealth {
   circuit_next_probe_at: string | null;
   last_failure_at: string | null;
   last_error_reason: string | null;
+  rate_limit_rpm?: number;
   updated_at: string;
 }
 
@@ -140,7 +141,7 @@ function getOutcomeBadge(outcome?: string | null) {
     case "delivered":
       return { label: "Delivered", style: { background: "#dcfce7", color: "#166534" } };
     case "retry_scheduled":
-      return { label: "Retrying", style: { background: "#fef3c7", color: "#92400e" } };
+      return { label: "Retry Scheduled", style: { background: "#fef3c7", color: "#92400e" } };
     case "rate_limited":
       return { label: "Rate Limited", style: { background: "#ffedd5", color: "#9a3412" } };
     case "circuit_open":
@@ -180,6 +181,9 @@ export default function App() {
   const [endpointsLoading, setEndpointsLoading] = useState(true);
   const [endpointsError, setEndpointsError] = useState<string | null>(null);
   const [resettingEndpointId, setResettingEndpointId] = useState<string | null>(null);
+  const [editingRateLimitId, setEditingRateLimitId] = useState<string | null>(null);
+  const [rateLimitDraft, setRateLimitDraft] = useState("");
+  const [savingRateLimit, setSavingRateLimit] = useState(false);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<DeliveryDetail | null>(null);
@@ -204,6 +208,9 @@ export default function App() {
     setError(null);
     setEndpointsError(null);
     setResettingEndpointId(null);
+    setEditingRateLimitId(null);
+    setRateLimitDraft("");
+    setSavingRateLimit(false);
     setNotice(null);
     setLastUpdated(null);
     setLoading(true);
@@ -305,6 +312,45 @@ export default function App() {
       setEndpointsError(formatFetchError(err, "Failed to reset circuit"));
     } finally {
       setResettingEndpointId(null);
+    }
+  }
+
+  async function saveEndpointRateLimit(endpointId: string) {
+    if (!token || isDemo) return;
+    const parsed = Number(rateLimitDraft);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10_000) {
+      setEndpointsError("Rate limit must be a whole number between 1 and 10,000 req/min.");
+      return;
+    }
+    try {
+      setSavingRateLimit(true);
+      setEndpointsError(null);
+      const res = await fetchWithTimeout(`${API_BASE}/api/endpoints/${endpointId}/rate-limit`, {
+        method: "PATCH",
+        headers: buildHeaders(token, { "Content-Type": "application/json" }),
+        body: JSON.stringify({ rateLimitRpm: parsed }),
+      });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
+      if (res.status === 403) {
+        setEndpointsError("Read-only demo mode cannot update rate limits.");
+        return;
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      setEditingRateLimitId(null);
+      setRateLimitDraft("");
+      await loadEndpoints(false, token);
+      setNotice(`Rate limit updated to ${parsed} req/min.`);
+      setTimeout(() => setNotice(null), 2500);
+    } catch (err) {
+      setEndpointsError(formatFetchError(err, "Failed to update rate limit"));
+    } finally {
+      setSavingRateLimit(false);
     }
   }
 
@@ -1019,6 +1065,7 @@ export default function App() {
                     <th style={{ padding: "10px 12px" }}>Target URL / Source</th>
                     <th style={{ padding: "10px 12px" }}>Health</th>
                     <th style={{ padding: "10px 12px" }}>Failure Streak</th>
+                    <th style={{ padding: "10px 12px" }}>Rate Limit</th>
                     <th style={{ padding: "10px 12px" }}>Next Probe</th>
                     <th style={{ padding: "10px 12px" }}>Last Error</th>
                     {!isDemo && <th style={{ padding: "10px 12px" }}>Action</th>}
@@ -1053,6 +1100,91 @@ export default function App() {
                         </td>
                         <td style={{ padding: "10px 12px", fontFamily: "monospace" }}>
                           {ep.consecutive_failures} / {ep.circuit_failure_threshold}
+                        </td>
+                        <td style={{ padding: "10px 12px", fontSize: 13, whiteSpace: "nowrap" }}>
+                          {!isDemo && editingRateLimitId === ep.id ? (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <input
+                                type="number"
+                                min={1}
+                                max={10000}
+                                aria-label="Rate limit requests per minute"
+                                value={rateLimitDraft}
+                                onChange={(e) => setRateLimitDraft(e.target.value)}
+                                disabled={savingRateLimit}
+                                style={{
+                                  width: 72,
+                                  padding: "3px 6px",
+                                  borderRadius: 4,
+                                  border: "1px solid #475569",
+                                  background: "#020617",
+                                  color: "#f8fafc",
+                                  fontSize: 12,
+                                }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => saveEndpointRateLimit(ep.id)}
+                                disabled={savingRateLimit}
+                                style={{
+                                  padding: "3px 8px",
+                                  borderRadius: 4,
+                                  border: "1px solid #2563eb",
+                                  background: "#2563eb",
+                                  color: "#fff",
+                                  cursor: savingRateLimit ? "not-allowed" : "pointer",
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {savingRateLimit ? "..." : "Save"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingRateLimitId(null);
+                                  setRateLimitDraft("");
+                                }}
+                                disabled={savingRateLimit}
+                                style={{
+                                  padding: "3px 8px",
+                                  borderRadius: 4,
+                                  border: "1px solid #475569",
+                                  background: "transparent",
+                                  color: "#cbd5e1",
+                                  cursor: "pointer",
+                                  fontSize: 11,
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <span style={{ fontFamily: "monospace" }}>{ep.rate_limit_rpm ?? 60} req/min</span>
+                              {!isDemo && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEndpointsError(null);
+                                    setEditingRateLimitId(ep.id);
+                                    setRateLimitDraft(String(ep.rate_limit_rpm ?? 60));
+                                  }}
+                                  style={{
+                                    padding: "2px 7px",
+                                    borderRadius: 4,
+                                    border: "1px solid #334155",
+                                    background: "#1e293b",
+                                    color: "#cbd5e1",
+                                    cursor: "pointer",
+                                    fontSize: 11,
+                                  }}
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td style={{ padding: "10px 12px", fontSize: 12, color: "#cbd5e1" }}>
                           {ep.circuit_state === "open"

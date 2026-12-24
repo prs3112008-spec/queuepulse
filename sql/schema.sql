@@ -38,6 +38,7 @@ CREATE TABLE webhook_endpoints (
     circuit_next_probe_at     TIMESTAMPTZ NULL,
     last_failure_at           TIMESTAMPTZ NULL,
     last_error_reason         TEXT NULL,
+    rate_limit_rpm            INTEGER NOT NULL DEFAULT 60 CHECK (rate_limit_rpm BETWEEN 1 AND 10000),
     paused_reason             TEXT,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
