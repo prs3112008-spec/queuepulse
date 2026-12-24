@@ -12,7 +12,7 @@
     "@queuepulse/shared": "workspace:*"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250214.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
     "wrangler": "^3.114.17"
   }
 }
