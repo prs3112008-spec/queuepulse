@@ -4,11 +4,15 @@ import express, { type Request, type Response, type NextFunction } from "express
 import helmet from "helmet";
 import { z } from "zod";
 import {
+  classifyDeliveryResponse,
   computeCircuitAfterDelivery,
   computeCircuitPreflight,
+  computeSmartBackoffMs,
   evaluateManualReplay,
+  parseRetryAfterMs,
   type CircuitBreakerSnapshot,
   type CircuitState,
+  type DeliveryAttemptOutcome,
 } from "@queuepulse/shared";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
@@ -149,11 +153,6 @@ let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
 let deliveriesFailed = 0;
 
-function computeBackoffSeconds(attemptNo: number): number {
-  // Exponential backoff: 5s, 10s, 20s, 40s... capped at 60s for local testing
-  return Math.min(60, 5 * Math.pow(2, Math.max(0, attemptNo - 1)));
-}
-
 function toCircuitSnapshot(row: Record<string, unknown>): CircuitBreakerSnapshot {
   const rawState = String(row.circuit_state ?? "closed");
   const circuitState: CircuitState =
@@ -171,9 +170,12 @@ function toCircuitSnapshot(row: Record<string, unknown>): CircuitBreakerSnapshot
 }
 
 function isLocalMockTarget(targetUrl: string): boolean {
+  const base = `http://127.0.0.1:${port}/internal/`;
   return (
-    targetUrl === `http://127.0.0.1:${port}/internal/mock-receiver` ||
-    targetUrl === `http://127.0.0.1:${port}/internal/mock-fail`
+    targetUrl === `${base}mock-receiver` ||
+    targetUrl === `${base}mock-fail` ||
+    targetUrl === `${base}mock-404` ||
+    targetUrl === `${base}mock-429`
   );
 }
 
@@ -200,6 +202,7 @@ async function performDeliveryAttempt(params: {
   const start = Date.now();
   let httpStatus: number | null = null;
   let errorMessage: string | null = null;
+  let retryAfterMs: number | null = null;
 
   let safeUrl = targetUrl;
   let ssrfBlocked = false;
@@ -231,6 +234,7 @@ async function performDeliveryAttempt(params: {
         redirect: "manual",
       });
       httpStatus = resp.status;
+      retryAfterMs = parseRetryAfterMs(resp.headers.get("retry-after"));
       if (resp.status >= 300 && resp.status < 400) {
         errorMessage = "Redirects are disabled for security";
       } else if (!resp.ok) {
@@ -249,14 +253,28 @@ async function performDeliveryAttempt(params: {
   }
 
   const latencyMs = Date.now() - start;
-  const ok = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
+  const classification = classifyDeliveryResponse(httpStatus, errorMessage);
+  const ok = classification === "success";
   if (ok) deliveriesSucceeded++;
   else deliveriesFailed++;
 
+  let outcome: DeliveryAttemptOutcome;
+  let delayMs: number | null = null;
+  if (ok) {
+    outcome = "delivered";
+  } else if (classification === "non_retryable") {
+    outcome = "dead_letter_non_retryable";
+  } else if (attemptNo >= maxAttempts) {
+    outcome = "dead_letter_exhausted";
+  } else {
+    outcome = "retry_scheduled";
+    delayMs = computeSmartBackoffMs(attemptNo, { retryAfterMs });
+  }
+
   await pool.query(
-    `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [deliveryId, attemptNo, httpStatus, latencyMs, errorMessage]
+    `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message, outcome)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [deliveryId, attemptNo, httpStatus, latencyMs, errorMessage, outcome]
   );
 
   if (endpointId && circuitSnapshot) {
@@ -302,10 +320,10 @@ async function performDeliveryAttempt(params: {
        WHERE delivery_id = $1`,
       [deliveryId, attemptNo]
     );
-    return { ok: true, status: "delivered", httpStatus, latencyMs, errorMessage: null };
+    return { ok: true, status: "delivered", outcome, httpStatus, latencyMs, errorMessage: null };
   }
 
-  if (attemptNo >= maxAttempts) {
+  if (outcome === "dead_letter_non_retryable" || outcome === "dead_letter_exhausted") {
     await pool.query(
       `UPDATE webhook_events
        SET status = 'dead_letter',
@@ -315,10 +333,10 @@ async function performDeliveryAttempt(params: {
        WHERE delivery_id = $1`,
       [deliveryId, attemptNo, errorMessage]
     );
-    return { ok: false, status: "dead_letter", httpStatus, latencyMs, errorMessage };
+    return { ok: false, status: "dead_letter", outcome, httpStatus, latencyMs, errorMessage };
   }
 
-  const delaySec = computeBackoffSeconds(attemptNo);
+  const delaySec = Math.max(1, Math.ceil((delayMs ?? 10_000) / 1000));
   await pool.query(
     `UPDATE webhook_events
      SET status = 'retrying',
@@ -328,7 +346,16 @@ async function performDeliveryAttempt(params: {
      WHERE delivery_id = $1`,
     [deliveryId, attemptNo, errorMessage, delaySec]
   );
-  return { ok: false, status: "retrying", httpStatus, latencyMs, errorMessage, nextRetryInSeconds: delaySec };
+  return {
+    ok: false,
+    status: "retrying",
+    outcome,
+    httpStatus,
+    latencyMs,
+    errorMessage,
+    retryAfterMs,
+    nextRetryInSeconds: delaySec,
+  };
 }
 
 let isPolling = false;
@@ -639,6 +666,15 @@ app.post("/internal/mock-fail", (req: Request, res: Response) => {
   res.status(500).json({ error: "Simulated downstream failure" });
 });
 
+app.post("/internal/mock-404", (_req: Request, res: Response) => {
+  res.status(404).json({ ok: false, mock: "permanent-404" });
+});
+
+app.post("/internal/mock-429", (_req: Request, res: Response) => {
+  res.setHeader("Retry-After", "30");
+  res.status(429).json({ ok: false, mock: "rate-limited-429" });
+});
+
 app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutationLimiter, async (req: Request, res: Response) => {
   try {
     const simulateFailure = Boolean(req.body?.fail);
@@ -658,12 +694,16 @@ app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutation
         res.status(400).json({ error: "targetUrl must be a string" });
         return;
       }
-      const check = await validateWebhookTargetUrl(req.body.targetUrl);
-      if (!check.ok) {
-        res.status(400).json({ error: check.reason });
-        return;
+      if (isLocalMockTarget(req.body.targetUrl)) {
+        targetUrl = req.body.targetUrl;
+      } else {
+        const check = await validateWebhookTargetUrl(req.body.targetUrl);
+        if (!check.ok) {
+          res.status(400).json({ error: check.reason });
+          return;
+        }
+        targetUrl = check.normalizedUrl;
       }
-      targetUrl = check.normalizedUrl;
     }
 
     const payload = req.body?.payload ?? {
@@ -814,7 +854,7 @@ app.get("/api/deliveries/:deliveryId", auth.requireAuth, async (req: Request, re
       return;
     }
     const attemptsRes = await pool.query(
-      `SELECT id, attempt_no, http_status, latency_ms, error_message, attempted_at
+      `SELECT id, attempt_no, http_status, latency_ms, error_message, outcome, attempted_at
        FROM delivery_attempts
        WHERE delivery_id = $1
        ORDER BY attempt_no ASC`,

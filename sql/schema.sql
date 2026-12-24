@@ -89,6 +89,15 @@ CREATE TABLE delivery_attempts (
     http_status   INT,
     latency_ms    INT NOT NULL,
     error_message TEXT,
+    outcome       TEXT NULL
+                  CHECK (outcome IS NULL OR outcome IN (
+                      'delivered',
+                      'retry_scheduled',
+                      'rate_limited',
+                      'circuit_open',
+                      'dead_letter_non_retryable',
+                      'dead_letter_exhausted'
+                  )),
     attempted_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

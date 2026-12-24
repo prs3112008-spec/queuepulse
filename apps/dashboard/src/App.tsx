@@ -30,6 +30,7 @@ interface Attempt {
   http_status: number | null;
   latency_ms: number | null;
   error_message: string | null;
+  outcome?: string | null;
   attempted_at: string;
 }
 
@@ -132,6 +133,25 @@ function getCircuitBadge(state: EndpointHealth["circuit_state"]) {
     label: "Healthy",
     style: { background: "#dcfce7", color: "#166534" },
   };
+}
+
+function getOutcomeBadge(outcome?: string | null) {
+  switch (outcome) {
+    case "delivered":
+      return { label: "Delivered", style: { background: "#dcfce7", color: "#166534" } };
+    case "retry_scheduled":
+      return { label: "Retrying", style: { background: "#fef3c7", color: "#92400e" } };
+    case "rate_limited":
+      return { label: "Rate Limited", style: { background: "#ffedd5", color: "#9a3412" } };
+    case "circuit_open":
+      return { label: "Circuit Paused", style: { background: "#fee2e2", color: "#991b1b" } };
+    case "dead_letter_non_retryable":
+      return { label: "Permanent Error — skipped retries", style: { background: "#fee2e2", color: "#991b1b" } };
+    case "dead_letter_exhausted":
+      return { label: "Max Retries Reached", style: { background: "#fee2e2", color: "#991b1b" } };
+    default:
+      return null;
+  }
 }
 
 export default function App() {
@@ -363,9 +383,16 @@ export default function App() {
       }
       if (res.status === 409) {
         const data = await res.json().catch(() => ({}));
-        setReplayError(
-          data.error ?? "Endpoint circuit is paused. Click Reset Circuit first or pass force=true to bypass."
-        );
+        if (data.circuitNextProbeAt) {
+          const localTime = new Date(data.circuitNextProbeAt).toLocaleString();
+          setReplayError(
+            `Endpoint circuit is paused until ${localTime}. Click Reset Circuit first or pass force=true to bypass.`
+          );
+        } else {
+          setReplayError(
+            data.error ?? "Endpoint circuit is paused. Click Reset Circuit first or pass force=true to bypass."
+          );
+        }
         return;
       }
       if (!res.ok) {
@@ -1398,31 +1425,49 @@ export default function App() {
                     <p style={{ color: "#64748b", fontSize: 13 }}>No attempts recorded.</p>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      {attempts.map((a) => (
-                        <div
-                          key={a.id}
-                          style={{
-                            padding: "10px 12px",
-                            borderRadius: 6,
-                            border: "1px solid #334155",
-                            background: "#1e293b",
-                            fontSize: 13,
-                          }}
-                        >
-                          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                            <strong>Attempt #{a.attempt_no}</strong>
-                            <span style={{ color: "#94a3b8" }}>
-                              {new Date(a.attempted_at).toLocaleTimeString()}
-                            </span>
+                      {attempts.map((a) => {
+                        const outcomeBadge = getOutcomeBadge(a.outcome);
+                        return (
+                          <div
+                            key={a.id}
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: 6,
+                              border: "1px solid #334155",
+                              background: "#1e293b",
+                              fontSize: 13,
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 4 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                <strong>Attempt #{a.attempt_no}</strong>
+                                {outcomeBadge && (
+                                  <span
+                                    style={{
+                                      padding: "1px 7px",
+                                      borderRadius: 999,
+                                      fontSize: 11,
+                                      fontWeight: 600,
+                                      ...outcomeBadge.style,
+                                    }}
+                                  >
+                                    {outcomeBadge.label}
+                                  </span>
+                                )}
+                              </div>
+                              <span style={{ color: "#94a3b8" }}>
+                                {new Date(a.attempted_at).toLocaleTimeString()}
+                              </span>
+                            </div>
+                            <div style={{ color: "#cbd5e1" }}>
+                              HTTP {a.http_status ?? "-"} • {a.latency_ms !== null ? `${a.latency_ms} ms` : "-"}
+                            </div>
+                            {a.error_message && (
+                              <div style={{ color: "#fca5a5", marginTop: 4 }}>{a.error_message}</div>
+                            )}
                           </div>
-                          <div style={{ color: "#cbd5e1" }}>
-                            HTTP {a.http_status ?? "-"} • {a.latency_ms !== null ? `${a.latency_ms} ms` : "-"}
-                          </div>
-                          {a.error_message && (
-                            <div style={{ color: "#fca5a5", marginTop: 4 }}>{a.error_message}</div>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
