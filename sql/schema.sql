@@ -29,9 +29,16 @@ CREATE TABLE webhook_endpoints (
     url               TEXT NOT NULL,
     is_active         BOOLEAN NOT NULL DEFAULT TRUE,
     delivery_mode     TEXT NOT NULL DEFAULT 'fat' CHECK (delivery_mode IN ('fat', 'thin')),
-    circuit_state     TEXT NOT NULL DEFAULT 'closed' CHECK (circuit_state IN ('closed', 'open', 'half_open')),
-    consecutive_fails INT NOT NULL DEFAULT 0,
-    paused_reason     TEXT,
+    circuit_state             TEXT NOT NULL DEFAULT 'closed' CHECK (circuit_state IN ('closed', 'open', 'half_open')),
+    consecutive_fails         INT NOT NULL DEFAULT 0,
+    consecutive_failures      INTEGER NOT NULL DEFAULT 0,
+    circuit_failure_threshold INTEGER NOT NULL DEFAULT 5,
+    circuit_cooldown_seconds  INTEGER NOT NULL DEFAULT 60,
+    circuit_opened_at         TIMESTAMPTZ NULL,
+    circuit_next_probe_at     TIMESTAMPTZ NULL,
+    last_failure_at           TIMESTAMPTZ NULL,
+    last_error_reason         TEXT NULL,
+    paused_reason             TEXT,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -99,3 +106,7 @@ CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_source_id
 
 CREATE INDEX IF NOT EXISTS idx_webhook_events_source_id
     ON webhook_events (source_id);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_circuit_state
+    ON webhook_endpoints (circuit_state, circuit_next_probe_at)
+    WHERE circuit_state <> 'closed';

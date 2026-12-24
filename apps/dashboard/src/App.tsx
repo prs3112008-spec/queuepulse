@@ -33,6 +33,24 @@ interface Attempt {
   attempted_at: string;
 }
 
+interface EndpointHealth {
+  id: string;
+  source_id: string;
+  source_slug: string;
+  source_name: string;
+  url: string;
+  is_active: boolean;
+  circuit_state: "closed" | "open" | "half_open";
+  consecutive_failures: number;
+  circuit_failure_threshold: number;
+  circuit_cooldown_seconds: number;
+  circuit_opened_at: string | null;
+  circuit_next_probe_at: string | null;
+  last_failure_at: string | null;
+  last_error_reason: string | null;
+  updated_at: string;
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:4000";
 const TOKEN_STORAGE_KEY = "queuepulse_session_token";
 
@@ -79,6 +97,14 @@ async function fetchWithTimeout(
   }
 }
 
+function formatFetchError(err: unknown, fallback: string): string {
+  const message = err instanceof Error ? err.message : fallback;
+  if (/failed to fetch|networkerror|load failed/i.test(message)) {
+    return "Cannot reach the delivery worker right now. On Render's free tier it may be waking up (~30–60s) — click Retry in a moment.";
+  }
+  return message;
+}
+
 function getStatusBadgeStyle(status: string) {
   if (status === "delivered") {
     return { background: "#dcfce7", color: "#166534" };
@@ -87,6 +113,25 @@ function getStatusBadgeStyle(status: string) {
     return { background: "#fee2e2", color: "#991b1b" };
   }
   return { background: "#fef3c7", color: "#92400e" };
+}
+
+function getCircuitBadge(state: EndpointHealth["circuit_state"]) {
+  if (state === "open") {
+    return {
+      label: "Paused — cooling down",
+      style: { background: "#fee2e2", color: "#991b1b" },
+    };
+  }
+  if (state === "half_open") {
+    return {
+      label: "Testing (Half-Open)",
+      style: { background: "#dbeafe", color: "#1e40af" },
+    };
+  }
+  return {
+    label: "Healthy",
+    style: { background: "#dcfce7", color: "#166534" },
+  };
 }
 
 export default function App() {
@@ -99,6 +144,7 @@ export default function App() {
   const [sessionCheckFailed, setSessionCheckFailed] = useState(false);
   const [retryAuthKey, setRetryAuthKey] = useState(0);
 
+  const [activeTab, setActiveTab] = useState<"deliveries" | "endpoints">("deliveries");
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -110,24 +156,36 @@ export default function App() {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [endpoints, setEndpoints] = useState<EndpointHealth[]>([]);
+  const [endpointsLoading, setEndpointsLoading] = useState(true);
+  const [endpointsError, setEndpointsError] = useState<string | null>(null);
+  const [resettingEndpointId, setResettingEndpointId] = useState<string | null>(null);
+
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<DeliveryDetail | null>(null);
   const [attempts, setAttempts] = useState<Attempt[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [replaying, setReplaying] = useState(false);
 
   const isDemo = role === "demo";
 
   function resetDashboardState() {
+    setActiveTab("deliveries");
     setDeliveries([]);
+    setEndpoints([]);
     setSelectedId(null);
     setDetail(null);
     setAttempts([]);
+    setDetailError(null);
     setAutoRefresh(false);
     setError(null);
+    setEndpointsError(null);
+    setResettingEndpointId(null);
     setNotice(null);
     setLastUpdated(null);
     setLoading(true);
+    setEndpointsLoading(true);
   }
 
   function handleLogout(message?: string) {
@@ -165,10 +223,66 @@ export default function App() {
       setDeliveries(data.deliveries ?? []);
       setLastUpdated(new Date().toLocaleTimeString());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load deliveries");
+      setError(formatFetchError(err, "Failed to load deliveries"));
     } finally {
       setLoading(false);
       if (showSpinner) setRefreshing(false);
+    }
+  }
+
+  async function loadEndpoints(showSpinner = false, tokenOverride?: string) {
+    const activeToken = tokenOverride ?? token;
+    if (!activeToken) return;
+    try {
+      if (showSpinner) setRefreshing(true);
+      setEndpointsError(null);
+      const res = await fetchWithTimeout(`${API_BASE}/api/endpoints`, {
+        headers: buildHeaders(activeToken),
+      });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setEndpoints(data.endpoints ?? []);
+      setLastUpdated(new Date().toLocaleTimeString());
+    } catch (err) {
+      setEndpointsError(formatFetchError(err, "Failed to load endpoints"));
+    } finally {
+      setEndpointsLoading(false);
+      if (showSpinner) setRefreshing(false);
+    }
+  }
+
+  async function resetEndpointCircuit(endpointId: string) {
+    if (!token || isDemo) return;
+    try {
+      setResettingEndpointId(endpointId);
+      setEndpointsError(null);
+      const res = await fetchWithTimeout(`${API_BASE}/api/endpoints/${endpointId}/reset-circuit`, {
+        method: "POST",
+        headers: buildHeaders(token),
+      });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
+      if (res.status === 403) {
+        setEndpointsError("Read-only demo mode cannot reset circuits.");
+        return;
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+      await loadEndpoints(false, token);
+      setNotice("Endpoint circuit reset to Healthy.");
+      setTimeout(() => setNotice(null), 2500);
+    } catch (err) {
+      setEndpointsError(formatFetchError(err, "Failed to reset circuit"));
+    } finally {
+      setResettingEndpointId(null);
     }
   }
 
@@ -194,7 +308,7 @@ export default function App() {
       setNotice("Test webhook sent!");
       setTimeout(() => setNotice(null), 2500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to send test webhook");
+      setError(formatFetchError(err, "Failed to send test webhook"));
     } finally {
       setSending(false);
     }
@@ -206,6 +320,7 @@ export default function App() {
     setSelectedId(deliveryId);
     setDetail(null);
     setAttempts([]);
+    setDetailError(null);
     setDetailLoading(true);
     try {
       const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}`, {
@@ -220,7 +335,7 @@ export default function App() {
       setDetail(data.delivery ?? null);
       setAttempts(data.attempts ?? []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load delivery details");
+      setDetailError(formatFetchError(err, "Failed to load delivery details"));
     } finally {
       setDetailLoading(false);
     }
@@ -248,7 +363,7 @@ export default function App() {
       setNotice("Webhook replayed!");
       setTimeout(() => setNotice(null), 2500);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to replay webhook");
+      setError(formatFetchError(err, "Failed to replay webhook"));
     } finally {
       setReplaying(false);
     }
@@ -258,6 +373,7 @@ export default function App() {
     setSelectedId(null);
     setDetail(null);
     setAttempts([]);
+    setDetailError(null);
   }
 
   async function handleAdminLogin(e: FormEvent) {
@@ -288,9 +404,9 @@ export default function App() {
       setToken(data.token);
       setRole(data.role);
       setSessionCheckFailed(false);
-      await loadDeliveries(false, data.token);
+      await Promise.all([loadDeliveries(false, data.token), loadEndpoints(false, data.token)]);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Unable to reach server.");
+      setAuthError(formatFetchError(err, "Unable to reach server."));
     } finally {
       setAuthBusy(false);
     }
@@ -315,9 +431,9 @@ export default function App() {
       setToken(data.token);
       setRole(data.role);
       setSessionCheckFailed(false);
-      await loadDeliveries(false, data.token);
+      await Promise.all([loadDeliveries(false, data.token), loadEndpoints(false, data.token)]);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : "Unable to reach server.");
+      setAuthError(formatFetchError(err, "Unable to reach server."));
     } finally {
       setAuthBusy(false);
     }
@@ -353,11 +469,11 @@ export default function App() {
         const data = await res.json();
         setToken(saved);
         setRole(data.role === "admin" ? "admin" : "demo");
-        await loadDeliveries(false, saved);
+        await Promise.all([loadDeliveries(false, saved), loadEndpoints(false, saved)]);
       } catch (err) {
         if (!active) return;
         setSessionCheckFailed(true);
-        setAuthError(err instanceof Error ? err.message : "Unable to verify session.");
+        setAuthError(formatFetchError(err, "Unable to verify session."));
       } finally {
         if (active) setAuthChecking(false);
       }
@@ -372,11 +488,15 @@ export default function App() {
     if (!autoRefresh || !token) return;
     const id = setInterval(() => {
       if (!document.hidden) {
-        loadDeliveries(false, token);
+        if (activeTab === "endpoints") {
+          loadEndpoints(false, token);
+        } else {
+          loadDeliveries(false, token);
+        }
       }
     }, 5000);
     return () => clearInterval(id);
-  }, [autoRefresh, token]);
+  }, [autoRefresh, token, activeTab]);
 
   useEffect(() => {
     if (!selectedId) return;
@@ -635,7 +755,13 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => loadDeliveries(true)}
+            onClick={() => {
+              if (activeTab === "endpoints") {
+                loadEndpoints(true);
+              } else {
+                loadDeliveries(true);
+              }
+            }}
             disabled={refreshing}
             style={{
               padding: "8px 14px",
@@ -720,6 +846,219 @@ export default function App() {
         </div>
       )}
 
+      <div
+        role="tablist"
+        aria-label="Dashboard sections"
+        style={{
+          display: "flex",
+          gap: 8,
+          marginBottom: 20,
+          borderBottom: "1px solid #1e293b",
+          paddingBottom: 10,
+        }}
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "deliveries"}
+          onClick={() => setActiveTab("deliveries")}
+          style={{
+            padding: "8px 14px",
+            borderRadius: 6,
+            border: activeTab === "deliveries" ? "1px solid #3b82f6" : "1px solid #1e293b",
+            background: activeTab === "deliveries" ? "#1e3a8a" : "#0f172a",
+            color: activeTab === "deliveries" ? "#f8fafc" : "#94a3b8",
+            fontWeight: activeTab === "deliveries" ? 600 : 400,
+            cursor: "pointer",
+            fontSize: 14,
+          }}
+        >
+          Deliveries
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "endpoints"}
+          onClick={() => {
+            setActiveTab("endpoints");
+            loadEndpoints(false);
+          }}
+          style={{
+            padding: "8px 14px",
+            borderRadius: 6,
+            border: activeTab === "endpoints" ? "1px solid #3b82f6" : "1px solid #1e293b",
+            background: activeTab === "endpoints" ? "#1e3a8a" : "#0f172a",
+            color: activeTab === "endpoints" ? "#f8fafc" : "#94a3b8",
+            fontWeight: activeTab === "endpoints" ? 600 : 400,
+            cursor: "pointer",
+            fontSize: 14,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <span>Endpoints &amp; Health</span>
+          {endpoints.filter((ep) => ep.circuit_state !== "closed").length > 0 && (
+            <span
+              style={{
+                padding: "1px 7px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 700,
+                background: "#fee2e2",
+                color: "#991b1b",
+              }}
+            >
+              {endpoints.filter((ep) => ep.circuit_state !== "closed").length}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {notice && (
+        <div style={{ padding: 10, marginBottom: 12, borderRadius: 6, background: "#064e3b", color: "#a7f3d0", fontSize: 13 }}>
+          {notice}
+        </div>
+      )}
+
+      {activeTab === "endpoints" ? (
+        <div>
+          {endpointsError && (
+            <div
+              role="alert"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 12,
+                flexWrap: "wrap",
+                padding: 12,
+                marginBottom: 16,
+                borderRadius: 6,
+                background: "#fee2e2",
+                color: "#991b1b",
+                fontSize: 13,
+              }}
+            >
+              <span>{endpointsError}</span>
+              <button
+                type="button"
+                onClick={() => loadEndpoints(true)}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid #991b1b",
+                  background: "#fff",
+                  color: "#991b1b",
+                  cursor: "pointer",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {lastUpdated && (
+            <div style={{ fontSize: 12, color: "#64748b", marginBottom: 10 }}>
+              Last updated: {lastUpdated} • Circuit breakers pause failing endpoints automatically after repeated 5xx, 408, 429, timeout, or network errors
+            </div>
+          )}
+
+          {endpointsLoading ? (
+            <p>Loading endpoints...</p>
+          ) : endpoints.length === 0 ? (
+            <p style={{ color: "#9ca3af" }}>No endpoints registered yet.</p>
+          ) : (
+            <div style={{ overflowX: "auto", border: "1px solid #374151", borderRadius: 8 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", textAlign: "left", fontSize: 14 }}>
+                <thead style={{ background: "#111827", color: "#9ca3af", borderBottom: "1px solid #374151" }}>
+                  <tr>
+                    <th style={{ padding: "10px 12px" }}>Target URL / Source</th>
+                    <th style={{ padding: "10px 12px" }}>Health</th>
+                    <th style={{ padding: "10px 12px" }}>Failure Streak</th>
+                    <th style={{ padding: "10px 12px" }}>Next Probe</th>
+                    <th style={{ padding: "10px 12px" }}>Last Error</th>
+                    {!isDemo && <th style={{ padding: "10px 12px" }}>Action</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {endpoints.map((ep) => {
+                    const circuit = getCircuitBadge(ep.circuit_state);
+                    const isResetting = resettingEndpointId === ep.id;
+                    return (
+                      <tr key={ep.id} style={{ borderBottom: "1px solid #1f2937" }}>
+                        <td style={{ padding: "10px 12px" }}>
+                          <div style={{ fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>{ep.url}</div>
+                          <div style={{ fontSize: 12, color: "#6b7280", marginTop: 2 }}>
+                            {ep.source_slug}
+                            {!ep.is_active ? " • inactive" : ""}
+                          </div>
+                        </td>
+                        <td style={{ padding: "10px 12px" }}>
+                          <span
+                            style={{
+                              padding: "2px 8px",
+                              borderRadius: 999,
+                              fontSize: 12,
+                              fontWeight: 600,
+                              whiteSpace: "nowrap",
+                              ...circuit.style,
+                            }}
+                          >
+                            {circuit.label}
+                          </span>
+                        </td>
+                        <td style={{ padding: "10px 12px", fontFamily: "monospace" }}>
+                          {ep.consecutive_failures} / {ep.circuit_failure_threshold}
+                        </td>
+                        <td style={{ padding: "10px 12px", fontSize: 12, color: "#cbd5e1" }}>
+                          {ep.circuit_state === "open"
+                            ? ep.circuit_next_probe_at
+                              ? new Date(ep.circuit_next_probe_at).toLocaleString()
+                              : "Due now"
+                            : "-"}
+                        </td>
+                        <td style={{ padding: "10px 12px", fontSize: 12, color: ep.last_error_reason ? "#fca5a5" : "#6b7280", maxWidth: 260, wordBreak: "break-word" }}>
+                          {ep.last_error_reason ?? "-"}
+                        </td>
+                        {!isDemo && (
+                          <td style={{ padding: "10px 12px" }}>
+                            {ep.circuit_state !== "closed" ? (
+                              <button
+                                type="button"
+                                onClick={() => resetEndpointCircuit(ep.id)}
+                                disabled={isResetting}
+                                style={{
+                                  padding: "5px 10px",
+                                  borderRadius: 6,
+                                  border: "1px solid #2563eb",
+                                  background: isResetting ? "#1e3a8a" : "#2563eb",
+                                  color: "#f8fafc",
+                                  cursor: isResetting ? "not-allowed" : "pointer",
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {isResetting ? "Resetting..." : "Reset Circuit"}
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: 12, color: "#64748b" }}>-</span>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : (
+      <>
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 20 }}>
         <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
           <div style={{ fontSize: 12, color: "#94a3b8" }}>Total Deliveries</div>
@@ -793,15 +1132,40 @@ export default function App() {
         </div>
       )}
 
-      {notice && (
-        <div style={{ padding: 10, marginBottom: 12, borderRadius: 6, background: "#064e3b", color: "#a7f3d0", fontSize: 13 }}>
-          {notice}
-        </div>
-      )}
-
       {error && (
-        <div role="alert" style={{ padding: 12, marginBottom: 16, borderRadius: 6, background: "#fee2e2", color: "#991b1b" }}>
-          {error}
+        <div
+          role="alert"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+            padding: 12,
+            marginBottom: 16,
+            borderRadius: 6,
+            background: "#fee2e2",
+            color: "#991b1b",
+            fontSize: 13,
+          }}
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => loadDeliveries(true)}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid #991b1b",
+              background: "#fff",
+              color: "#991b1b",
+              cursor: "pointer",
+              fontSize: 12,
+              fontWeight: 600,
+            }}
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -867,6 +1231,8 @@ export default function App() {
           </table>
         </div>
       )}
+      </>
+      )}
 
       {selectedId && (
         <div
@@ -902,7 +1268,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => replayDelivery(selectedId)}
-                  disabled={replaying || detailLoading || isDemo}
+                  disabled={replaying || detailLoading || Boolean(detailError) || isDemo}
                   title={isDemo ? "Disabled in read-only demo mode" : "Replay this delivery"}
                   aria-label={isDemo ? "Replay (disabled in read-only demo mode)" : "Replay delivery"}
                   style={{
@@ -935,8 +1301,40 @@ export default function App() {
               </div>
             </div>
 
-            {detailLoading || !detail ? (
+            {detailLoading ? (
               <p style={{ color: "#9ca3af" }}>Loading details...</p>
+            ) : detailError ? (
+              <div
+                role="alert"
+                style={{
+                  padding: 12,
+                  borderRadius: 6,
+                  background: "#450a0a",
+                  border: "1px solid #7f1d1d",
+                  color: "#fecaca",
+                  fontSize: 13,
+                }}
+              >
+                <div style={{ marginBottom: 10 }}>{detailError}</div>
+                <button
+                  type="button"
+                  onClick={() => openDetail(selectedId)}
+                  style={{
+                    padding: "6px 12px",
+                    borderRadius: 6,
+                    border: "1px solid #ef4444",
+                    background: "#7f1d1d",
+                    color: "#fff",
+                    cursor: "pointer",
+                    fontSize: 12,
+                    fontWeight: 600,
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : !detail ? (
+              <p style={{ color: "#9ca3af" }}>No delivery details available.</p>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
                 <div style={{ fontSize: 13, lineHeight: 1.7, color: "#cbd5e1" }}>

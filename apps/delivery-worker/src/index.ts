@@ -3,6 +3,12 @@ import crypto from "node:crypto";
 import express, { type Request, type Response, type NextFunction } from "express";
 import helmet from "helmet";
 import { z } from "zod";
+import {
+  computeCircuitAfterDelivery,
+  computeCircuitPreflight,
+  type CircuitBreakerSnapshot,
+  type CircuitState,
+} from "@queuepulse/shared";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
 import {
@@ -147,15 +153,40 @@ function computeBackoffSeconds(attemptNo: number): number {
   return Math.min(60, 5 * Math.pow(2, Math.max(0, attemptNo - 1)));
 }
 
+function toCircuitSnapshot(row: Record<string, unknown>): CircuitBreakerSnapshot {
+  const rawState = String(row.circuit_state ?? "closed");
+  const circuitState: CircuitState =
+    rawState === "open" || rawState === "half_open" ? rawState : "closed";
+  return {
+    circuitState,
+    consecutiveFailures: Number(row.consecutive_failures ?? 0),
+    failureThreshold: Number(row.circuit_failure_threshold ?? 5),
+    cooldownSeconds: Number(row.circuit_cooldown_seconds ?? 60),
+    openedAt: row.circuit_opened_at ? new Date(String(row.circuit_opened_at)) : null,
+    nextProbeAt: row.circuit_next_probe_at ? new Date(String(row.circuit_next_probe_at)) : null,
+    lastFailureAt: row.last_failure_at ? new Date(String(row.last_failure_at)) : null,
+    lastErrorReason: typeof row.last_error_reason === "string" ? row.last_error_reason : null,
+  };
+}
+
+function isLocalMockTarget(targetUrl: string): boolean {
+  return (
+    targetUrl === `http://127.0.0.1:${port}/internal/mock-receiver` ||
+    targetUrl === `http://127.0.0.1:${port}/internal/mock-fail`
+  );
+}
+
 async function performDeliveryAttempt(params: {
   deliveryId: string;
+  endpointId?: string;
+  circuitSnapshot?: CircuitBreakerSnapshot;
   targetUrl: string;
   payloadStr: string;
   attemptNo: number;
   maxAttempts: number;
   signingSecret?: string | null;
 }) {
-  const { deliveryId, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
+  const { deliveryId, endpointId, circuitSnapshot, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
   const ts = Math.floor(Date.now() / 1000).toString();
   const signingKey = params.signingSecret || crypto.randomBytes(24).toString("base64");
   const sig = crypto
@@ -168,26 +199,51 @@ async function performDeliveryAttempt(params: {
   let httpStatus: number | null = null;
   let errorMessage: string | null = null;
 
-  try {
-    const resp = await fetch(targetUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-queuepulse-delivery-id": deliveryId,
-        "x-queuepulse-timestamp": ts,
-        "x-queuepulse-signature": `v1=${sig}`,
-        "x-queuepulse-attempt": String(attemptNo),
-      },
-      body: payloadStr,
-      signal: AbortSignal.timeout(10_000),
-      redirect: "manual",
-    });
-    httpStatus = resp.status;
-    if (!resp.ok) {
-      errorMessage = `HTTP ${resp.status}`;
+  let safeUrl = targetUrl;
+  let ssrfBlocked = false;
+  if (!isLocalMockTarget(targetUrl)) {
+    const check = await validateWebhookTargetUrl(targetUrl);
+    if (!check.ok) {
+      ssrfBlocked = true;
+      errorMessage = `Blocked destination: ${check.reason}`;
+    } else {
+      safeUrl = check.normalizedUrl;
     }
-  } catch (err) {
-    errorMessage = err instanceof Error ? err.message : String(err);
+  }
+
+  if (!ssrfBlocked) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      const resp = await fetch(safeUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-queuepulse-delivery-id": deliveryId,
+          "x-queuepulse-timestamp": ts,
+          "x-queuepulse-signature": `v1=${sig}`,
+          "x-queuepulse-attempt": String(attemptNo),
+        },
+        body: payloadStr,
+        signal: controller.signal,
+        redirect: "manual",
+      });
+      httpStatus = resp.status;
+      if (resp.status >= 300 && resp.status < 400) {
+        errorMessage = "Redirects are disabled for security";
+      } else if (!resp.ok) {
+        errorMessage = `HTTP ${resp.status}`;
+      }
+    } catch (err) {
+      errorMessage =
+        err instanceof Error && err.name === "AbortError"
+          ? "Timeout after 10000ms"
+          : err instanceof Error
+            ? err.message
+            : String(err);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   const latencyMs = Date.now() - start;
@@ -200,6 +256,37 @@ async function performDeliveryAttempt(params: {
      VALUES ($1, $2, $3, $4, $5)`,
     [deliveryId, attemptNo, httpStatus, latencyMs, errorMessage]
   );
+
+  if (endpointId && circuitSnapshot) {
+    const transition = computeCircuitAfterDelivery(
+      circuitSnapshot,
+      { ok, httpStatus, errorMessage },
+      new Date()
+    );
+    if (transition.shouldUpdateDb) {
+      const next = transition.next;
+      await pool.query(
+        `UPDATE webhook_endpoints
+         SET circuit_state = $2,
+             consecutive_failures = $3,
+             circuit_opened_at = $4,
+             circuit_next_probe_at = $5,
+             last_failure_at = $6,
+             last_error_reason = $7,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          endpointId,
+          next.circuitState,
+          next.consecutiveFailures,
+          next.openedAt,
+          next.nextProbeAt,
+          next.lastFailureAt,
+          next.lastErrorReason,
+        ]
+      );
+    }
+  }
 
   if (ok) {
     await pool.query(
@@ -271,10 +358,19 @@ async function processDueRetries(): Promise<number> {
     const due = await pool.query(
       `SELECT
          e.delivery_id,
+         e.endpoint_id,
          e.payload_redacted,
          e.attempt_count,
          e.max_attempts,
          ep.url AS target_url,
+         ep.circuit_state,
+         ep.consecutive_failures,
+         ep.circuit_failure_threshold,
+         ep.circuit_cooldown_seconds,
+         ep.circuit_opened_at,
+         ep.circuit_next_probe_at,
+         ep.last_failure_at,
+         ep.last_error_reason,
          es.secret_enc
        FROM webhook_events e
        JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
@@ -290,16 +386,76 @@ async function processDueRetries(): Promise<number> {
       [ids]
     );
 
+    const probedEndpoints = new Set<string>();
+    let sentCount = 0;
+
     for (const row of due.rows) {
       try {
+        const endpointId = String(row.endpoint_id);
+        let snapshot = toCircuitSnapshot(row);
+
+        // If another row in this same batch already claimed a probe for this endpoint, defer cleanly.
+        if (probedEndpoints.has(endpointId)) {
+          await pool.query(
+            `UPDATE webhook_events
+             SET status = CASE WHEN attempt_count = 0 THEN 'pending' ELSE 'retrying' END,
+                 next_retry_at = NOW() + interval '15 seconds'
+             WHERE delivery_id = $1`,
+            [row.delivery_id]
+          );
+          continue;
+        }
+
+        const preflight = computeCircuitPreflight(snapshot, new Date());
+        if (preflight.action === "skip") {
+          await pool.query(
+            `UPDATE webhook_events
+             SET status = CASE WHEN attempt_count = 0 THEN 'pending' ELSE 'retrying' END,
+                 next_retry_at = $2
+             WHERE delivery_id = $1`,
+            [row.delivery_id, preflight.rescheduleAt]
+          );
+          continue;
+        }
+
+        if (preflight.action === "probe") {
+          const probeRes = await pool.query(
+            `UPDATE webhook_endpoints
+             SET circuit_state = 'half_open',
+                 updated_at = NOW()
+             WHERE id = $1
+               AND circuit_state = 'open'
+               AND (circuit_next_probe_at IS NULL OR circuit_next_probe_at <= NOW())
+             RETURNING circuit_state, consecutive_failures, circuit_failure_threshold,
+                       circuit_cooldown_seconds, circuit_opened_at, circuit_next_probe_at,
+                       last_failure_at, last_error_reason`,
+            [endpointId]
+          );
+          if (probeRes.rows.length === 0) {
+            await pool.query(
+              `UPDATE webhook_events
+               SET status = CASE WHEN attempt_count = 0 THEN 'pending' ELSE 'retrying' END,
+                   next_retry_at = NOW() + interval '15 seconds'
+               WHERE delivery_id = $1`,
+              [row.delivery_id]
+            );
+            continue;
+          }
+          snapshot = toCircuitSnapshot(probeRes.rows[0]);
+          probedEndpoints.add(endpointId);
+        }
+
         const nextAttempt = Number(row.attempt_count) + 1;
         const signingSecret =
           typeof row.secret_enc === "string"
             ? decryptEndpointSecret(row.secret_enc, sessionSecret)
             : null;
         console.log(`[retry-worker] delivering ${row.delivery_id} (attempt ${nextAttempt}/${row.max_attempts})`);
+        sentCount++;
         await performDeliveryAttempt({
           deliveryId: row.delivery_id,
+          endpointId,
+          circuitSnapshot: snapshot,
           targetUrl: row.target_url,
           payloadStr: JSON.stringify(row.payload_redacted),
           attemptNo: nextAttempt,
@@ -318,7 +474,7 @@ async function processDueRetries(): Promise<number> {
         );
       }
     }
-    return due.rows.length;
+    return sentCount;
   } catch (err) {
     console.error("[retry-worker] poll error:", err instanceof Error ? err.message : err);
     return 0;
@@ -326,6 +482,13 @@ async function processDueRetries(): Promise<number> {
     isPolling = false;
   }
 }
+
+app.get("/", (_req: Request, res: Response) => {
+  res.status(200).json({
+    service: "queuepulse-delivery-worker",
+    status: "ok",
+  });
+});
 
 app.get("/health", (_req: Request, res: Response) => {
   res.status(200).json({
@@ -522,10 +685,13 @@ app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutation
     const epRes = await pool.query(
       `INSERT INTO webhook_endpoints (tenant_id, source_id, url)
        VALUES ($1, $2, $3)
-       RETURNING id`,
+       RETURNING id, circuit_state, consecutive_failures, circuit_failure_threshold,
+                 circuit_cooldown_seconds, circuit_opened_at, circuit_next_probe_at,
+                 last_failure_at, last_error_reason`,
       ["tenant_dev", sourceId, targetUrl]
     );
     const endpointId = epRes.rows[0].id;
+    const circuitSnapshot = toCircuitSnapshot(epRes.rows[0]);
 
     const evRes = await pool.query(
       `INSERT INTO webhook_events (
@@ -554,6 +720,8 @@ app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutation
 
     const outcome = await performDeliveryAttempt({
       deliveryId,
+      endpointId,
+      circuitSnapshot,
       targetUrl,
       payloadStr,
       attemptNo: 1,
@@ -669,10 +837,19 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
     const evRes = await pool.query(
       `SELECT
         e.delivery_id,
+        e.endpoint_id,
         e.payload_redacted,
         e.attempt_count,
         e.max_attempts,
         ep.url AS target_url,
+        ep.circuit_state,
+        ep.consecutive_failures,
+        ep.circuit_failure_threshold,
+        ep.circuit_cooldown_seconds,
+        ep.circuit_opened_at,
+        ep.circuit_next_probe_at,
+        ep.last_failure_at,
+        ep.last_error_reason,
         es.secret_enc
       FROM webhook_events e
       JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
@@ -699,6 +876,7 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
       typeof row.secret_enc === "string"
         ? decryptEndpointSecret(row.secret_enc, sessionSecret)
         : null;
+    const circuitSnapshot = toCircuitSnapshot(row);
 
     await pool.query(
       `UPDATE webhook_events
@@ -709,6 +887,8 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
 
     const outcome = await performDeliveryAttempt({
       deliveryId: row.delivery_id,
+      endpointId: String(row.endpoint_id),
+      circuitSnapshot,
       targetUrl: row.target_url,
       payloadStr: JSON.stringify(row.payload_redacted),
       attemptNo: nextAttempt,
@@ -776,8 +956,13 @@ app.get("/api/sources", auth.requireAuth, async (_req: Request, res: Response) =
               'is_active', ep.is_active,
               'delivery_mode', ep.delivery_mode,
               'circuit_state', ep.circuit_state,
-              'consecutive_fails', ep.consecutive_fails,
-              'paused_reason', ep.paused_reason,
+              'consecutive_failures', ep.consecutive_failures,
+              'circuit_failure_threshold', ep.circuit_failure_threshold,
+              'circuit_cooldown_seconds', ep.circuit_cooldown_seconds,
+              'circuit_opened_at', ep.circuit_opened_at,
+              'circuit_next_probe_at', ep.circuit_next_probe_at,
+              'last_failure_at', ep.last_failure_at,
+              'last_error_reason', ep.last_error_reason,
               'created_at', ep.created_at,
               'updated_at', ep.updated_at
             )
@@ -796,6 +981,97 @@ app.get("/api/sources", auth.requireAuth, async (_req: Request, res: Response) =
     res.status(500).json({ error: "Failed to load sources" });
   }
 });
+
+app.get("/api/endpoints", auth.requireAuth, async (_req: Request, res: Response) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        ep.id,
+        ep.source_id,
+        s.slug AS source_slug,
+        s.name AS source_name,
+        ep.url,
+        ep.is_active,
+        ep.circuit_state,
+        ep.consecutive_failures,
+        ep.circuit_failure_threshold,
+        ep.circuit_cooldown_seconds,
+        ep.circuit_opened_at,
+        ep.circuit_next_probe_at,
+        ep.last_failure_at,
+        ep.last_error_reason,
+        ep.created_at,
+        ep.updated_at
+      FROM webhook_endpoints ep
+      JOIN sources s ON s.id = ep.source_id
+      ORDER BY
+        CASE ep.circuit_state
+          WHEN 'open' THEN 0
+          WHEN 'half_open' THEN 1
+          ELSE 2
+        END,
+        ep.updated_at DESC
+    `);
+    res.status(200).json({ endpoints: result.rows });
+  } catch (err) {
+    console.error("[api/endpoints] list error:", err instanceof Error ? err.message : err);
+    res.status(500).json({ error: "Failed to load endpoints" });
+  }
+});
+
+app.post(
+  "/api/endpoints/:endpointId/reset-circuit",
+  auth.requireAuth,
+  auth.requireAdmin,
+  mutationLimiter,
+  async (req: Request, res: Response) => {
+    const { endpointId } = req.params;
+    if (!UUID_RE.test(endpointId)) {
+      res.status(400).json({ error: "Invalid endpointId" });
+      return;
+    }
+    try {
+      const updated = await pool.query(
+        `UPDATE webhook_endpoints
+         SET circuit_state = 'closed',
+             consecutive_failures = 0,
+             circuit_opened_at = NULL,
+             circuit_next_probe_at = NULL,
+             last_failure_at = NULL,
+             last_error_reason = NULL,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, url, is_active, circuit_state, consecutive_failures,
+                   circuit_failure_threshold, circuit_cooldown_seconds,
+                   circuit_opened_at, circuit_next_probe_at,
+                   last_failure_at, last_error_reason`,
+        [endpointId]
+      );
+      if (updated.rows.length === 0) {
+        res.status(404).json({ error: "Endpoint not found" });
+        return;
+      }
+
+      const eventsRes = await pool.query(
+        `UPDATE webhook_events
+         SET next_retry_at = NOW()
+         WHERE endpoint_id = $1
+           AND status IN ('pending', 'retrying')`,
+        [endpointId]
+      );
+
+      wakeRetryWorker();
+      res.status(200).json({
+        ok: true,
+        endpoint: updated.rows[0],
+        eventsRescheduled: eventsRes.rowCount ?? 0,
+      });
+    } catch (err) {
+      console.error("[api/endpoints/:id/reset-circuit] error:", err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Failed to reset endpoint circuit" });
+    }
+  }
+);
 
 app.post(
   "/api/endpoints",
@@ -1113,6 +1389,8 @@ const server = app.listen(port, () => {
   console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
   scheduleNextPoll(IDLE_DELAYS_MS[0]);
 });
+server.keepAliveTimeout = 120_000;
+server.headersTimeout = 125_000;
 
 function shutdown(signal: string) {
   console.log(`[queuepulse-delivery-worker] received ${signal}, shutting down...`);
