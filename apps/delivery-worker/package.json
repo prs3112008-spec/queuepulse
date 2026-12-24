@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "tsc",
+    "build": "pnpm --filter @queuepulse/shared build && tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit"
   },

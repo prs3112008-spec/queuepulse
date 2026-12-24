@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "pnpm --filter @queuepulse/shared build && wrangler deploy",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
