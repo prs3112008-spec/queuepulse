@@ -211,13 +211,13 @@ importers:
         specifier: ^10.4.20
         version: 10.7.1(postcss@8.5.35)
       postcss:
-        specifier: ^8.5.1
+        specifier: ^8.5.23
         version: 8.5.35
       tailwindcss:
         specifier: ^3.4.17
         version: 3.4.19(tsx@4.23.16)
       vite:
-        specifier: ^6.1.0
+        specifier: ^6.4.6
         version: 6.4.6(@types/node@22.20.8)(jiti@1.21.7)(tsx@4.23.16)
 
   apps/delivery-worker:
@@ -234,9 +234,15 @@ importers:
       express:
         specifier: ^4.21.2
         version: 4.22.3
+      helmet:
+        specifier: ^9.0.0
+        version: 9.0.0
       pg:
         specifier: ^8.23.1
         version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
     devDependencies:
       '@types/express':
         specifier: ^4.17.25
@@ -261,7 +267,7 @@ importers:
         specifier: ^4.20250214.0
         version: 4.20260702.1
       wrangler:
-        specifier: ^3.109.0
+        specifier: ^3.114.17
         version: 3.114.17(@cloudflare/workers-types@4.20260702.1)
 
   packages/shared: {}
@@ -1551,6 +1557,10 @@ packages:
     resolution: {integrity: sha512-T2UbfbBEF32wiepXIsMlTW9+dDYC6wMh/t/vYA4tuOMKqWz/n3vr1NFSxQiyP+zk2mXsoMA/i/7qV6LKut1t1A==}
     engines: {node: '>= 0.4'}
 
+  helmet@9.0.0:
+    resolution: {integrity: sha512-qUB7OsI+3U0xCSYLJZE10TwIwG+I87WtJYUhSc/A/uEiWMYW8y425Ey8OODnZXm+P8WCr8qdtWEMHnH2D/bgfg==}
+    engines: {node: '>=22.0.0'}
+
   http-errors@2.0.1:
     resolution: {integrity: sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ==}
     engines: {node: '>= 0.8'}
@@ -2159,6 +2169,9 @@ packages:
 
   zod@3.22.3:
     resolution: {integrity: sha512-EjIevzuJRiRPbVH4mGc8nApb/lVLKVpmUhAaR5R5doKGfAnGJ6Gr3CViAVjP+4FWSxCsybeWQdcgCtbX+7oZug==}
+
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
 snapshots:
 
@@ -3236,6 +3249,8 @@ snapshots:
     dependencies:
       function-bind: 1.1.2
 
+  helmet@9.0.0: {}
+
   http-errors@2.0.1:
     dependencies:
       depd: 2.0.0
@@ -3843,3 +3858,5 @@ snapshots:
       stacktracey: 2.2.0
 
   zod@3.22.3: {}
+
+  zod@4.6.7: {}

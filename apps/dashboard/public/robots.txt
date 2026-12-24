@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://queuepulse-dashboard.patelrudra.workers.dev/sitemap.xml

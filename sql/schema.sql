@@ -90,3 +90,12 @@ CREATE INDEX idx_delivery_attempts_delivery_id
 
 CREATE INDEX idx_delivery_attempts_attempted_at
     ON delivery_attempts (attempted_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_source_secrets_source_id
+    ON source_secrets (source_id);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_source_id
+    ON webhook_endpoints (source_id);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_events_source_id
+    ON webhook_events (source_id);

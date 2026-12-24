@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 interface Delivery {
   delivery_id: string;
@@ -33,6 +33,25 @@ interface Attempt {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:4000";
 
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 10_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error("Request timed out. Please try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function getStatusBadgeStyle(status: string) {
   if (status === "delivered") {
     return { background: "#dcfce7", color: "#166534" };
@@ -65,7 +84,7 @@ export default function App() {
     try {
       if (showSpinner) setRefreshing(true);
       setError(null);
-      const res = await fetch(`${API_BASE}/api/deliveries`);
+      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setDeliveries(data.deliveries ?? []);
@@ -82,7 +101,7 @@ export default function App() {
     try {
       setSending(true);
       setError(null);
-      const res = await fetch(`${API_BASE}/internal/test-enqueue`, {
+      const res = await fetchWithTimeout(`${API_BASE}/internal/test-enqueue`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
       });
@@ -103,7 +122,7 @@ export default function App() {
     setAttempts([]);
     setDetailLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/api/deliveries/${deliveryId}`);
+      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setDetail(data.delivery ?? null);
@@ -119,7 +138,7 @@ export default function App() {
     try {
       setReplaying(true);
       setError(null);
-      const res = await fetch(`${API_BASE}/api/deliveries/${deliveryId}/replay`, {
+      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}/replay`, {
         method: "POST",
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -169,10 +188,21 @@ export default function App() {
   useEffect(() => {
     if (!autoRefresh) return;
     const id = setInterval(() => {
-      loadDeliveries(false);
+      if (!document.hidden) {
+        loadDeliveries(false);
+      }
     }, 5000);
     return () => clearInterval(id);
   }, [autoRefresh]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") closeDetail();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedId]);
 
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1080, margin: "0 auto", padding: "32px 20px" }}>
@@ -530,6 +560,30 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <footer
+        style={{
+          marginTop: 32,
+          paddingTop: 16,
+          borderTop: "1px solid #1e293b",
+          display: "flex",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 12,
+          fontSize: 12,
+          color: "#64748b",
+        }}
+      >
+        <span>QueuePulse — Webhook Delivery Observability</span>
+        <div style={{ display: "flex", gap: 16 }}>
+          <a href="/privacy-policy" style={{ color: "#94a3b8", textDecoration: "none" }}>
+            Privacy Policy
+          </a>
+          <a href="/terms" style={{ color: "#94a3b8", textDecoration: "none" }}>
+            Terms of Service
+          </a>
+        </div>
+      </footer>
     </div>
   );
 }

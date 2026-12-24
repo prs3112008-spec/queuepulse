@@ -1,13 +1,48 @@
-﻿import "dotenv/config";
+import "dotenv/config";
 import crypto from "node:crypto";
-import express, { type Request, type Response } from "express";
+import express, { type Request, type Response, type NextFunction } from "express";
+import helmet from "helmet";
+import { z } from "zod";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
 
-const app = express();
-const port = Number(process.env.PORT ?? 4000);
+const envSchema = z.object({
+  PORT: z.coerce.number().int().positive().default(4000),
+  DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
+  UPSTASH_REDIS_REST_URL: z.string().optional(),
+  UPSTASH_REDIS_REST_TOKEN: z.string().optional(),
+});
 
-app.use(express.json());
+const parsedEnv = envSchema.safeParse(process.env);
+if (!parsedEnv.success) {
+  console.error(
+    "[queuepulse-delivery-worker] Missing/invalid env vars:",
+    parsedEnv.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(", ")
+  );
+  process.exit(1);
+}
+
+const app = express();
+const port = parsedEnv.data.PORT;
+
+app.disable("x-powered-by");
+app.use(
+  helmet({
+    strictTransportSecurity: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: true,
+    },
+    xFrameOptions: { action: "deny" },
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+  })
+);
+app.use(express.json({ limit: "256kb" }));
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
@@ -18,6 +53,27 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Lightweight in-memory sliding-window rate limiter for mutation routes
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const hits = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = req.ip ?? req.socket.remoteAddress ?? "unknown";
+    const now = Date.now();
+    const recent = (hits.get(key) ?? []).filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - recent[0])) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(429).json({ error: "Too many requests", retryAfterSeconds: retryAfterSec });
+      return;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    next();
+  };
+}
+
+const mutationLimiter = createRateLimiter(30, 60_000);
 
 let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
@@ -166,6 +222,25 @@ app.get("/health", (_req: Request, res: Response) => {
   });
 });
 
+app.get("/api/health", async (_req: Request, res: Response) => {
+  let dbOk = false;
+  try {
+    const check = Promise.race([
+      checkDb(),
+      new Promise<boolean>((_, reject) =>
+        setTimeout(() => reject(new Error("DB health timeout")), 2500)
+      ),
+    ]);
+    dbOk = await check;
+  } catch {
+    dbOk = false;
+  }
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.get("/health/deps", async (_req: Request, res: Response) => {
   const result = { postgres: false, redis: false };
   try { result.postgres = await checkDb(); } catch (err) {
@@ -198,7 +273,7 @@ app.post("/internal/mock-fail", (req: Request, res: Response) => {
   res.status(500).json({ error: "Simulated downstream failure" });
 });
 
-app.post("/internal/test-enqueue", async (req: Request, res: Response) => {
+app.post("/internal/test-enqueue", mutationLimiter, async (req: Request, res: Response) => {
   try {
     const simulateFailure = Boolean(req.body?.fail);
     const maxAttempts = Number.isInteger(req.body?.maxAttempts) ? req.body.maxAttempts : (simulateFailure ? 3 : 5);
@@ -364,7 +439,7 @@ app.get("/api/deliveries/:deliveryId", async (req: Request, res: Response) => {
   }
 });
 
-app.post("/api/deliveries/:deliveryId/replay", async (req: Request, res: Response) => {
+app.post("/api/deliveries/:deliveryId/replay", mutationLimiter, async (req: Request, res: Response) => {
   try {
     const { deliveryId } = req.params;
     const evRes = await pool.query(
@@ -430,7 +505,29 @@ app.get("/metrics", (_req: Request, res: Response) => {
   res.status(200).send(lines.join("\n") + "\n");
 });
 
-app.listen(port, () => {
-  console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
-  setInterval(processDueRetries, 5000);
+// Explicit catch-all 404 handler for unknown routes
+app.use((_req: Request, res: Response) => {
+  res.status(404).json({ error: "Not found" });
 });
+
+const server = app.listen(port, () => {
+  console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
+});
+const retryTimer = setInterval(processDueRetries, 5000);
+
+function shutdown(signal: string) {
+  console.log(`[queuepulse-delivery-worker] received ${signal}, shutting down...`);
+  clearInterval(retryTimer);
+  server.close(async () => {
+    try {
+      await pool.end();
+    } catch (err) {
+      console.error("[shutdown] error closing pg pool:", err instanceof Error ? err.message : err);
+    }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
