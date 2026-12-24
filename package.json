@@ -13,6 +13,6 @@
     "tf:validate": "terraform -chdir=infra/terraform validate"
   },
   "devDependencies": {
-    "typescript": "^5.7.2"
+    "typescript": "^7.1.2"
   }
 }
