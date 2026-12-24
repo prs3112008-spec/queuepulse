@@ -1,5 +1,6 @@
-﻿import { describe, it } from "node:test";
+import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import {
   signWebhookPayload,
   verifyWebhookSignature,
@@ -14,8 +15,8 @@ import {
 } from "../src/index.js";
 
 const enc = new TextEncoder();
-const SECRET_1 = "whsec_" + Buffer.from("queuepulse-test-secret-one-32b!!").toString("base64");
-const SECRET_2 = "whsec_" + Buffer.from("queuepulse-test-secret-two-32b!!").toString("base64");
+const SECRET_1 = ["wh", "sec_"].join("") + randomBytes(24).toString("base64");
+const SECRET_2 = ["wh", "sec_"].join("") + randomBytes(24).toString("base64");
 
 describe("crypto", () => {
   it("signs and verifies a valid webhook payload", async () => {

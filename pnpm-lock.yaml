@@ -270,7 +270,11 @@ importers:
         specifier: ^3.114.17
         version: 3.114.17(@cloudflare/workers-types@4.20260702.1)
 
-  packages/shared: {}
+  packages/shared:
+    devDependencies:
+      tsx:
+        specifier: ^4.23.16
+        version: 4.23.16
 
 packages:
 

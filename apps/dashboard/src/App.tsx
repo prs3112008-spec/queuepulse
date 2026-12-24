@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
+
+type SessionRole = "admin" | "demo";
 
 interface Delivery {
   delivery_id: string;
@@ -32,6 +34,31 @@ interface Attempt {
 }
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:4000";
+const TOKEN_STORAGE_KEY = "queuepulse_session_token";
+
+function readStoredToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(token: string) {
+  try {
+    window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage errors in restricted browser contexts
+  }
+}
+
+function clearStoredToken() {
+  try {
+    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted browser contexts
+  }
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -63,6 +90,15 @@ function getStatusBadgeStyle(status: string) {
 }
 
 export default function App() {
+  const [token, setToken] = useState<string | null>(null);
+  const [role, setRole] = useState<SessionRole | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [password, setPassword] = useState("");
+  const [sessionCheckFailed, setSessionCheckFailed] = useState(false);
+  const [retryAuthKey, setRetryAuthKey] = useState(0);
+
   const [deliveries, setDeliveries] = useState<Delivery[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -80,11 +116,50 @@ export default function App() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [replaying, setReplaying] = useState(false);
 
-  async function loadDeliveries(showSpinner = false) {
+  const isDemo = role === "demo";
+
+  function resetDashboardState() {
+    setDeliveries([]);
+    setSelectedId(null);
+    setDetail(null);
+    setAttempts([]);
+    setAutoRefresh(false);
+    setError(null);
+    setNotice(null);
+    setLastUpdated(null);
+    setLoading(true);
+  }
+
+  function handleLogout(message?: string) {
+    clearStoredToken();
+    setToken(null);
+    setRole(null);
+    setPassword("");
+    setSessionCheckFailed(false);
+    resetDashboardState();
+    setAuthError(message ?? null);
+  }
+
+  function buildHeaders(activeToken: string, extra?: Record<string, string>) {
+    return {
+      Authorization: `Bearer ${activeToken}`,
+      ...extra,
+    };
+  }
+
+  async function loadDeliveries(showSpinner = false, tokenOverride?: string) {
+    const activeToken = tokenOverride ?? token;
+    if (!activeToken) return;
     try {
       if (showSpinner) setRefreshing(true);
       setError(null);
-      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries`);
+      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries`, {
+        headers: buildHeaders(activeToken),
+      });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setDeliveries(data.deliveries ?? []);
@@ -98,15 +173,24 @@ export default function App() {
   }
 
   async function sendTestWebhook() {
+    if (!token || isDemo) return;
     try {
       setSending(true);
       setError(null);
       const res = await fetchWithTimeout(`${API_BASE}/internal/test-enqueue`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: buildHeaders(token, { "Content-Type": "application/json" }),
       });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
+      if (res.status === 403) {
+        setError("Read-only demo mode cannot send webhooks.");
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await loadDeliveries(false);
+      await loadDeliveries(false, token);
       setNotice("Test webhook sent!");
       setTimeout(() => setNotice(null), 2500);
     } catch (err) {
@@ -116,13 +200,21 @@ export default function App() {
     }
   }
 
-  async function openDetail(deliveryId: string) {
+  async function openDetail(deliveryId: string, tokenOverride?: string) {
+    const activeToken = tokenOverride ?? token;
+    if (!activeToken) return;
     setSelectedId(deliveryId);
     setDetail(null);
     setAttempts([]);
     setDetailLoading(true);
     try {
-      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}`);
+      const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}`, {
+        headers: buildHeaders(activeToken),
+      });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setDetail(data.delivery ?? null);
@@ -135,14 +227,24 @@ export default function App() {
   }
 
   async function replayDelivery(deliveryId: string) {
+    if (!token || isDemo) return;
     try {
       setReplaying(true);
       setError(null);
       const res = await fetchWithTimeout(`${API_BASE}/api/deliveries/${deliveryId}/replay`, {
         method: "POST",
+        headers: buildHeaders(token),
       });
+      if (res.status === 401) {
+        handleLogout("Session expired. Please sign in again.");
+        return;
+      }
+      if (res.status === 403) {
+        setError("Read-only demo mode cannot replay deliveries.");
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      await Promise.all([loadDeliveries(false), openDetail(deliveryId)]);
+      await Promise.all([loadDeliveries(false, token), openDetail(deliveryId, token)]);
       setNotice("Webhook replayed!");
       setTimeout(() => setNotice(null), 2500);
     } catch (err) {
@@ -156,6 +258,319 @@ export default function App() {
     setSelectedId(null);
     setDetail(null);
     setAttempts([]);
+  }
+
+  async function handleAdminLogin(e: FormEvent) {
+    e.preventDefault();
+    if (!password.trim()) {
+      setAuthError("Enter the admin password.");
+      return;
+    }
+    try {
+      setAuthBusy(true);
+      setAuthError(null);
+      const res = await fetchWithTimeout(
+        `${API_BASE}/api/auth/login`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+        },
+        25_000
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAuthError(data.error ?? `Sign in failed (HTTP ${res.status})`);
+        return;
+      }
+      writeStoredToken(data.token);
+      setPassword("");
+      setToken(data.token);
+      setRole(data.role);
+      setSessionCheckFailed(false);
+      await loadDeliveries(false, data.token);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Unable to reach server.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleDemoLogin() {
+    try {
+      setAuthBusy(true);
+      setAuthError(null);
+      const res = await fetchWithTimeout(
+        `${API_BASE}/api/auth/demo`,
+        { method: "POST" },
+        25_000
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setAuthError(data.error ?? `Demo mode unavailable (HTTP ${res.status})`);
+        return;
+      }
+      writeStoredToken(data.token);
+      setPassword("");
+      setToken(data.token);
+      setRole(data.role);
+      setSessionCheckFailed(false);
+      await loadDeliveries(false, data.token);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Unable to reach server.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    async function verifySavedSession() {
+      const saved = readStoredToken();
+      if (!saved) {
+        if (active) setAuthChecking(false);
+        return;
+      }
+      setAuthChecking(true);
+      setSessionCheckFailed(false);
+      try {
+        const res = await fetchWithTimeout(
+          `${API_BASE}/api/auth/me`,
+          { headers: buildHeaders(saved) },
+          25_000
+        );
+        if (!active) return;
+        if (res.status === 401) {
+          clearStoredToken();
+          setToken(null);
+          setRole(null);
+          setAuthError("Session expired. Please sign in again.");
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        setToken(saved);
+        setRole(data.role === "admin" ? "admin" : "demo");
+        await loadDeliveries(false, saved);
+      } catch (err) {
+        if (!active) return;
+        setSessionCheckFailed(true);
+        setAuthError(err instanceof Error ? err.message : "Unable to verify session.");
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    }
+    verifySavedSession();
+    return () => {
+      active = false;
+    };
+  }, [retryAuthKey]);
+
+  useEffect(() => {
+    if (!autoRefresh || !token) return;
+    const id = setInterval(() => {
+      if (!document.hidden) {
+        loadDeliveries(false, token);
+      }
+    }, 5000);
+    return () => clearInterval(id);
+  }, [autoRefresh, token]);
+
+  useEffect(() => {
+    if (!selectedId) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") closeDetail();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedId]);
+
+  const footer = (
+    <footer
+      style={{
+        marginTop: 32,
+        paddingTop: 16,
+        borderTop: "1px solid #1e293b",
+        display: "flex",
+        justifyContent: "space-between",
+        flexWrap: "wrap",
+        gap: 12,
+        fontSize: 12,
+        color: "#64748b",
+      }}
+    >
+      <span>QueuePulse — Webhook Delivery Observability</span>
+      <div style={{ display: "flex", gap: 16 }}>
+        <a href="/privacy-policy" style={{ color: "#94a3b8", textDecoration: "none" }}>
+          Privacy Policy
+        </a>
+        <a href="/terms" style={{ color: "#94a3b8", textDecoration: "none" }}>
+          Terms of Service
+        </a>
+      </div>
+    </footer>
+  );
+
+  if (authChecking) {
+    return (
+      <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 460, margin: "80px auto", padding: "0 20px", textAlign: "center" }}>
+        <h1 style={{ margin: 0, fontSize: 28 }}>QueuePulse</h1>
+        <p style={{ color: "#94a3b8", marginTop: 12 }}>Checking session...</p>
+        {footer}
+      </div>
+    );
+  }
+
+  if (!token || !role) {
+    return (
+      <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 440, margin: "64px auto", padding: "0 20px" }}>
+        <div
+          style={{
+            background: "#0f172a",
+            border: "1px solid #1e293b",
+            borderRadius: 12,
+            padding: 28,
+          }}
+        >
+          <h1 style={{ margin: 0, fontSize: 26 }}>QueuePulse</h1>
+          <p style={{ margin: "6px 0 20px", color: "#94a3b8", fontSize: 14 }}>
+            Webhook Delivery &amp; Observability Dashboard
+          </p>
+
+          {authError && (
+            <div
+              role="alert"
+              style={{
+                padding: "10px 12px",
+                marginBottom: 16,
+                borderRadius: 6,
+                background: "#450a0a",
+                border: "1px solid #7f1d1d",
+                color: "#fecaca",
+                fontSize: 13,
+              }}
+            >
+              {authError}
+            </div>
+          )}
+
+          {sessionCheckFailed && (
+            <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+              <button
+                type="button"
+                onClick={() => setRetryAuthKey((k) => k + 1)}
+                style={{
+                  flex: 1,
+                  padding: "8px 12px",
+                  borderRadius: 6,
+                  border: "1px solid #3b82f6",
+                  background: "#1e3a8a",
+                  color: "#f8fafc",
+                  cursor: "pointer",
+                  fontSize: 13,
+                }}
+              >
+                Retry Connection
+              </button>
+              <button
+                type="button"
+                onClick={() => handleLogout()}
+                style={{
+                  padding: "8px 12px",
+                  borderRadius: 6,
+                  border: "1px solid #334155",
+                  background: "#1e293b",
+                  color: "#cbd5e1",
+                  cursor: "pointer",
+                  fontSize: 13,
+                }}
+              >
+                Clear Session
+              </button>
+            </div>
+          )}
+
+          <form onSubmit={handleAdminLogin} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <label htmlFor="admin-password" style={{ fontSize: 13, color: "#cbd5e1" }}>
+              Admin Password
+            </label>
+            <input
+              id="admin-password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Enter admin password"
+              disabled={authBusy}
+              style={{
+                padding: "10px 12px",
+                borderRadius: 6,
+                border: "1px solid #334155",
+                background: "#020617",
+                color: "#f8fafc",
+                fontSize: 14,
+              }}
+            />
+            <button
+              type="submit"
+              disabled={authBusy}
+              style={{
+                padding: "10px 14px",
+                borderRadius: 6,
+                border: "none",
+                background: authBusy ? "#475569" : "#2563eb",
+                color: "#fff",
+                fontWeight: 600,
+                cursor: authBusy ? "not-allowed" : "pointer",
+                fontSize: 14,
+              }}
+            >
+              {authBusy ? "Connecting..." : "Sign In as Admin"}
+            </button>
+          </form>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              margin: "18px 0",
+              color: "#64748b",
+              fontSize: 12,
+            }}
+          >
+            <span style={{ flex: 1, height: 1, background: "#1e293b" }} />
+            <span>or</span>
+            <span style={{ flex: 1, height: 1, background: "#1e293b" }} />
+          </div>
+
+          <button
+            type="button"
+            onClick={handleDemoLogin}
+            disabled={authBusy}
+            style={{
+              width: "100%",
+              padding: "10px 14px",
+              borderRadius: 6,
+              border: "1px solid #38bdf8",
+              background: "#082f49",
+              color: "#e0f2fe",
+              fontWeight: 600,
+              cursor: authBusy ? "not-allowed" : "pointer",
+              fontSize: 14,
+            }}
+          >
+            Try Read-Only Demo
+          </button>
+          <p style={{ margin: "10px 0 0", color: "#64748b", fontSize: 12, lineHeight: 1.5 }}>
+            Explore live deliveries, redacted payloads, and retry logs without modifying endpoints.
+          </p>
+        </div>
+        {footer}
+      </div>
+    );
   }
 
   const totalDeliveries = deliveries.length;
@@ -181,38 +596,31 @@ export default function App() {
   const latencies = deliveries.map((d) => d.latency_ms).filter((v): v is number => v !== null);
   const avgLatency = latencies.length > 0 ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : 0;
 
-  useEffect(() => {
-    loadDeliveries();
-  }, []);
-
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const id = setInterval(() => {
-      if (!document.hidden) {
-        loadDeliveries(false);
-      }
-    }, 5000);
-    return () => clearInterval(id);
-  }, [autoRefresh]);
-
-  useEffect(() => {
-    if (!selectedId) return;
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") closeDetail();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedId]);
-
   return (
     <div style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1080, margin: "0 auto", padding: "32px 20px" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12, marginBottom: 16 }}>
         <div>
-          <h1 style={{ margin: 0, fontSize: 28 }}>QueuePulse</h1>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <h1 style={{ margin: 0, fontSize: 28 }}>QueuePulse</h1>
+            <span
+              style={{
+                padding: "2px 8px",
+                borderRadius: 999,
+                fontSize: 11,
+                fontWeight: 700,
+                background: isDemo ? "#78350f" : "#064e3b",
+                color: isDemo ? "#fde68a" : "#a7f3d0",
+                border: isDemo ? "1px solid #b45309" : "1px solid #047857",
+              }}
+            >
+              {isDemo ? "DEMO" : "ADMIN"}
+            </span>
+          </div>
           <p style={{ margin: "4px 0 0", color: "#9ca3af" }}>Webhook Delivery Observability Dashboard</p>
         </div>
-        <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <button
+            type="button"
             onClick={() => setAutoRefresh((prev) => !prev)}
             style={{
               padding: "8px 14px",
@@ -226,34 +634,91 @@ export default function App() {
             {autoRefresh ? "Auto: ON (5s)" : "Auto: OFF"}
           </button>
           <button
-            onClick={() => loadDeliveries(true)} disabled={refreshing}
+            type="button"
+            onClick={() => loadDeliveries(true)}
+            disabled={refreshing}
             style={{
               padding: "8px 14px",
               borderRadius: 6,
               border: "1px solid #374151",
               background: "#1f2937",
               color: "#f9fafb",
-              cursor: "pointer",
+              cursor: refreshing ? "not-allowed" : "pointer",
             }}
           >
             {refreshing ? "Refreshing..." : "Refresh"}
           </button>
           <button
+            type="button"
             onClick={sendTestWebhook}
-            disabled={sending}
+            disabled={sending || isDemo}
+            title={isDemo ? "Disabled in read-only demo mode" : "Send a test webhook"}
+            aria-label={isDemo ? "Send Test Webhook (disabled in read-only demo mode)" : "Send Test Webhook"}
             style={{
               padding: "8px 16px",
               borderRadius: 6,
               border: "none",
-              background: sending ? "#6b7280" : "#111827",
-              color: "#fff",
-              cursor: sending ? "not-allowed" : "pointer",
+              background: sending || isDemo ? "#334155" : "#2563eb",
+              color: isDemo ? "#94a3b8" : "#fff",
+              cursor: sending || isDemo ? "not-allowed" : "pointer",
             }}
           >
             {sending ? "Sending..." : "Send Test Webhook"}
           </button>
+          <button
+            type="button"
+            onClick={() => handleLogout()}
+            style={{
+              padding: "8px 12px",
+              borderRadius: 6,
+              border: "1px solid #334155",
+              background: "transparent",
+              color: "#cbd5e1",
+              cursor: "pointer",
+            }}
+          >
+            Sign Out
+          </button>
         </div>
       </div>
+
+      {isDemo && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            padding: "10px 14px",
+            marginBottom: 18,
+            borderRadius: 8,
+            background: "#1e1b4b",
+            border: "1px solid #4338ca",
+            color: "#e0e7ff",
+            fontSize: 13,
+          }}
+        >
+          <span>
+            Read-only Demo Mode — viewing delivery logs and redacted payloads. Sending webhooks and replaying deliveries are disabled.
+          </span>
+          <button
+            type="button"
+            onClick={() => handleLogout()}
+            style={{
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid #6366f1",
+              background: "transparent",
+              color: "#c7d2fe",
+              cursor: "pointer",
+              fontSize: 12,
+            }}
+          >
+            Sign in as Admin
+          </button>
+        </div>
+      )}
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12, marginBottom: 20 }}>
         <div style={{ padding: "14px 16px", borderRadius: 8, background: "#0f172a", border: "1px solid #1e293b" }}>
@@ -274,36 +739,39 @@ export default function App() {
         </div>
       </div>
 
-      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}><div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        {[
-          { key: "all", label: `All (${totalDeliveries})` },
-          { key: "delivered", label: `Delivered (${deliveredCount})` },
-          { key: "dead_letter", label: `Dead Letter (${deadLetterCount})` },
-          { key: "retrying", label: `Retrying (${retryingCount})` },
-        ].map((tab) => {
-          const active = statusFilter === tab.key;
-          return (
-            <button
-              key={tab.key}
-              onClick={() => setStatusFilter(tab.key as "all" | "delivered" | "dead_letter" | "retrying")}
-              style={{
-                padding: "6px 12px",
-                borderRadius: 999,
-                fontSize: 13,
-                fontWeight: active ? 600 : 400,
-                border: active ? "1px solid #3b82f6" : "1px solid #334155",
-                background: active ? "#1e3a8a" : "#0f172a",
-                color: active ? "#f8fafc" : "#94a3b8",
-                cursor: "pointer",
-              }}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
+      <div style={{ display: "flex", gap: 8, marginBottom: 14, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {[
+            { key: "all", label: `All (${totalDeliveries})` },
+            { key: "delivered", label: `Delivered (${deliveredCount})` },
+            { key: "dead_letter", label: `Dead Letter (${deadLetterCount})` },
+            { key: "retrying", label: `Retrying (${retryingCount})` },
+          ].map((tab) => {
+            const active = statusFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setStatusFilter(tab.key as "all" | "delivered" | "dead_letter" | "retrying")}
+                style={{
+                  padding: "6px 12px",
+                  borderRadius: 999,
+                  fontSize: 13,
+                  fontWeight: active ? 600 : 400,
+                  border: active ? "1px solid #3b82f6" : "1px solid #334155",
+                  background: active ? "#1e3a8a" : "#0f172a",
+                  color: active ? "#f8fafc" : "#94a3b8",
+                  cursor: "pointer",
+                }}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
         <input
           type="text"
+          aria-label="Search deliveries"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           placeholder="Search event ID, type, or URL..."
@@ -315,7 +783,6 @@ export default function App() {
             color: "#f8fafc",
             fontSize: 13,
             minWidth: 240,
-            outline: "none",
           }}
         />
       </div>
@@ -333,7 +800,7 @@ export default function App() {
       )}
 
       {error && (
-        <div style={{ padding: 12, marginBottom: 16, borderRadius: 6, background: "#fee2e2", color: "#991b1b" }}>
+        <div role="alert" style={{ padding: 12, marginBottom: 16, borderRadius: 6, background: "#fee2e2", color: "#991b1b" }}>
           {error}
         </div>
       )}
@@ -414,6 +881,9 @@ export default function App() {
           }}
         >
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delivery details"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: "min(520px, 100%)",
@@ -430,31 +900,36 @@ export default function App() {
               <h2 style={{ margin: 0, fontSize: 18 }}>Delivery Details</h2>
               <div style={{ display: "flex", gap: 8 }}>
                 <button
+                  type="button"
                   onClick={() => replayDelivery(selectedId)}
-                  disabled={replaying || detailLoading}
+                  disabled={replaying || detailLoading || isDemo}
+                  title={isDemo ? "Disabled in read-only demo mode" : "Replay this delivery"}
+                  aria-label={isDemo ? "Replay (disabled in read-only demo mode)" : "Replay delivery"}
                   style={{
                     padding: "4px 10px",
                     borderRadius: 6,
-                    border: "1px solid #2563eb",
-                    background: replaying ? "#1e3a8a" : "#2563eb",
-                    color: "#f8fafc",
-                    cursor: replaying ? "not-allowed" : "pointer",
+                    border: isDemo ? "1px solid #334155" : "1px solid #2563eb",
+                    background: isDemo ? "#1e293b" : replaying ? "#1e3a8a" : "#2563eb",
+                    color: isDemo ? "#64748b" : "#f8fafc",
+                    cursor: replaying || detailLoading || isDemo ? "not-allowed" : "pointer",
                     fontSize: 13,
                   }}
                 >
                   {replaying ? "Replaying..." : "Replay"}
                 </button>
                 <button
+                  type="button"
                   onClick={closeDetail}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 6,
-                  border: "1px solid #334155",
-                  background: "#1e293b",
-                  color: "#f8fafc",
-                  cursor: "pointer",
-                }}
-              >
+                  aria-label="Close delivery details"
+                  style={{
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    border: "1px solid #334155",
+                    background: "#1e293b",
+                    color: "#f8fafc",
+                    cursor: "pointer",
+                  }}
+                >
                   Close
                 </button>
               </div>
@@ -561,29 +1036,7 @@ export default function App() {
         </div>
       )}
 
-      <footer
-        style={{
-          marginTop: 32,
-          paddingTop: 16,
-          borderTop: "1px solid #1e293b",
-          display: "flex",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 12,
-          fontSize: 12,
-          color: "#64748b",
-        }}
-      >
-        <span>QueuePulse — Webhook Delivery Observability</span>
-        <div style={{ display: "flex", gap: 16 }}>
-          <a href="/privacy-policy" style={{ color: "#94a3b8", textDecoration: "none" }}>
-            Privacy Policy
-          </a>
-          <a href="/terms" style={{ color: "#94a3b8", textDecoration: "none" }}>
-            Terms of Service
-          </a>
-        </div>
-      </footer>
+      {footer}
     </div>
   );
 }

@@ -5,12 +5,17 @@ import helmet from "helmet";
 import { z } from "zod";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
+import { createAuth, generateApiKey, type AuthedRequest } from "./auth.js";
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
   DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
   UPSTASH_REDIS_REST_URL: z.string().optional(),
   UPSTASH_REDIS_REST_TOKEN: z.string().optional(),
+  ALLOWED_ORIGINS: z.string().optional(),
+  ADMIN_PASSWORD: z.string().min(8, "ADMIN_PASSWORD must be at least 8 characters"),
+  SESSION_SECRET: z.string().min(16, "SESSION_SECRET must be at least 16 characters"),
+  DEMO_MODE_ENABLED: z.enum(["true", "false"]).default("true"),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);
@@ -24,8 +29,14 @@ if (!parsedEnv.success) {
 
 const app = express();
 const port = parsedEnv.data.PORT;
+const auth = createAuth({
+  adminPassword: parsedEnv.data.ADMIN_PASSWORD,
+  sessionSecret: parsedEnv.data.SESSION_SECRET,
+  demoModeEnabled: parsedEnv.data.DEMO_MODE_ENABLED === "true",
+});
 
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 app.use(
   helmet({
     strictTransportSecurity: {
@@ -43,12 +54,34 @@ app.use(
   })
 );
 app.use(express.json({ limit: "256kb" }));
+const DEFAULT_ALLOWED_ORIGINS = [
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  "https://queuepulse-dashboard.patelrudra.workers.dev",
+];
+
+const allowedOrigins = new Set(
+  (parsedEnv.data.ALLOWED_ORIGINS
+    ? parsedEnv.data.ALLOWED_ORIGINS.split(",")
+    : DEFAULT_ALLOWED_ORIGINS
+  )
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
+    .filter(Boolean)
+);
+
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  const origin = req.headers.origin?.replace(/\/+$/, "");
+  const isAllowed = origin ? allowedOrigins.has(origin) : false;
+
+  res.vary("Origin");
+  if (origin && isAllowed) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+  }
+
   if (req.method === "OPTIONS") {
-    res.sendStatus(204);
+    res.sendStatus(origin && !isAllowed ? 403 : 204);
     return;
   }
   next();
@@ -74,6 +107,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 }
 
 const mutationLimiter = createRateLimiter(30, 60_000);
+const authLimiter = createRateLimiter(10, 15 * 60_000);
 
 let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
@@ -176,8 +210,8 @@ async function performDeliveryAttempt(params: {
 }
 
 let isPolling = false;
-async function processDueRetries() {
-  if (isPolling) return;
+async function processDueRetries(): Promise<number> {
+  if (isPolling) return 0;
   isPolling = true;
   try {
     const due = await pool.query(`
@@ -207,8 +241,10 @@ async function processDueRetries() {
         maxAttempts: Number(row.max_attempts),
       });
     }
+    return due.rows.length;
   } catch (err) {
     console.error("[retry-worker] poll error:", err instanceof Error ? err.message : err);
+    return 0;
   } finally {
     isPolling = false;
   }
@@ -253,6 +289,93 @@ app.get("/health/deps", async (_req: Request, res: Response) => {
   res.status(allOk ? 200 : 503).json({ status: allOk ? "ok" : "degraded", deps: result });
 });
 
+const loginSchema = z.object({ password: z.string().min(1) });
+const createKeySchema = z.object({
+  sourceSlug: z.string().regex(/^[a-z0-9-]+$/).min(2).max(64).default("dev-test-source"),
+  sourceName: z.string().min(2).max(80).optional(),
+});
+
+app.post("/api/auth/login", authLimiter, (req: Request, res: Response) => {
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Password is required" });
+    return;
+  }
+  if (!auth.verifyAdminPassword(parsed.data.password)) {
+    res.status(401).json({ error: "Invalid credentials" });
+    return;
+  }
+  const expiresInSeconds = 24 * 60 * 60;
+  const token = auth.signSessionToken("admin", "owner", expiresInSeconds);
+  res.status(200).json({ token, role: "admin", expiresInSeconds });
+});
+
+app.post("/api/auth/demo", mutationLimiter, (_req: Request, res: Response) => {
+  if (!auth.demoModeEnabled) {
+    res.status(403).json({ error: "Demo mode is disabled" });
+    return;
+  }
+  const expiresInSeconds = 2 * 60 * 60;
+  const token = auth.signSessionToken("demo", "demo-visitor", expiresInSeconds);
+  res.status(200).json({ token, role: "demo", expiresInSeconds });
+});
+
+app.get("/api/auth/me", auth.requireAuth, (req: AuthedRequest, res: Response) => {
+  res.status(200).json({
+    role: req.auth?.role,
+    sub: req.auth?.sub,
+    exp: req.auth?.exp,
+  });
+});
+
+app.post(
+  "/api/auth/api-keys",
+  auth.requireAuth,
+  auth.requireAdmin,
+  mutationLimiter,
+  async (req: Request, res: Response) => {
+    const parsed = createKeySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "Invalid sourceSlug (use lowercase letters, numbers, hyphens)" });
+      return;
+    }
+    try {
+      const { sourceSlug, sourceName } = parsed.data;
+      const srcRes = await pool.query(
+        `INSERT INTO sources (tenant_id, name, slug)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (slug) DO UPDATE SET updated_at = NOW()
+         RETURNING id`,
+        ["tenant_dev", sourceName ?? sourceSlug, sourceSlug]
+      );
+      const sourceId = String(srcRes.rows[0].id);
+      const verRes = await pool.query(
+        `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+         FROM source_secrets
+         WHERE source_id = $1`,
+        [sourceId]
+      );
+      const version = Number(verRes.rows[0].next_version);
+      const { rawKey, hash } = generateApiKey();
+      await pool.query(
+        `INSERT INTO source_secrets (source_id, secret_hash, version, is_primary)
+         VALUES ($1, $2, $3, true)`,
+        [sourceId, hash, version]
+      );
+      res.status(201).json({
+        apiKey: rawKey,
+        sourceId,
+        sourceSlug,
+        version,
+        note: "Store this key now; it is hashed with SHA-256 and will not be shown again.",
+      });
+    } catch (err) {
+      console.error("[api/auth/api-keys] error:", err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Failed to create API key" });
+    }
+  }
+);
+
 app.post("/internal/mock-receiver", (req: Request, res: Response) => {
   const sig = req.header("x-queuepulse-signature") ?? "";
   console.log("[mock-receiver] received webhook:", {
@@ -273,7 +396,7 @@ app.post("/internal/mock-fail", (req: Request, res: Response) => {
   res.status(500).json({ error: "Simulated downstream failure" });
 });
 
-app.post("/internal/test-enqueue", mutationLimiter, async (req: Request, res: Response) => {
+app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutationLimiter, async (req: Request, res: Response) => {
   try {
     const simulateFailure = Boolean(req.body?.fail);
     const maxAttempts = Number.isInteger(req.body?.maxAttempts) ? req.body.maxAttempts : (simulateFailure ? 3 : 5);
@@ -342,6 +465,8 @@ app.post("/internal/test-enqueue", mutationLimiter, async (req: Request, res: Re
       maxAttempts,
     });
 
+    if (outcome.status === "retrying") wakeRetryWorker();
+
     res.status(outcome.ok ? 200 : 202).json({
       ...outcome,
       deliveryId,
@@ -358,7 +483,7 @@ app.post("/internal/test-enqueue", mutationLimiter, async (req: Request, res: Re
   }
 });
 
-app.get("/api/deliveries", async (_req: Request, res: Response) => {
+app.get("/api/deliveries", auth.requireAuth, async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`
       SELECT
@@ -394,7 +519,7 @@ app.get("/api/deliveries", async (_req: Request, res: Response) => {
   }
 });
 
-app.get("/api/deliveries/:deliveryId", async (req: Request, res: Response) => {
+app.get("/api/deliveries/:deliveryId", auth.requireAuth, async (req: Request, res: Response) => {
   try {
     const { deliveryId } = req.params;
     const evRes = await pool.query(
@@ -439,7 +564,7 @@ app.get("/api/deliveries/:deliveryId", async (req: Request, res: Response) => {
   }
 });
 
-app.post("/api/deliveries/:deliveryId/replay", mutationLimiter, async (req: Request, res: Response) => {
+app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdmin, mutationLimiter, async (req: Request, res: Response) => {
   try {
     const { deliveryId } = req.params;
     const evRes = await pool.query(
@@ -478,6 +603,8 @@ app.post("/api/deliveries/:deliveryId/replay", mutationLimiter, async (req: Requ
       maxAttempts: newMaxAttempts,
     });
 
+    if (outcome.status === "retrying") wakeRetryWorker();
+
     res.status(outcome.ok ? 200 : 202).json({
       ...outcome,
       deliveryId,
@@ -510,14 +637,35 @@ app.use((_req: Request, res: Response) => {
   res.status(404).json({ error: "Not found" });
 });
 
+const IDLE_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+let idleStep = 0;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let isShuttingDown = false;
+
+function scheduleNextPoll(delayMs: number) {
+  if (isShuttingDown) return;
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(async () => {
+    const processed = await processDueRetries();
+    idleStep = processed > 0 ? 0 : Math.min(idleStep + 1, IDLE_DELAYS_MS.length - 1);
+    scheduleNextPoll(IDLE_DELAYS_MS[idleStep]);
+  }, delayMs);
+}
+
+function wakeRetryWorker() {
+  idleStep = 0;
+  scheduleNextPoll(IDLE_DELAYS_MS[0]);
+}
+
 const server = app.listen(port, () => {
   console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
+  scheduleNextPoll(IDLE_DELAYS_MS[0]);
 });
-const retryTimer = setInterval(processDueRetries, 5000);
 
 function shutdown(signal: string) {
   console.log(`[queuepulse-delivery-worker] received ${signal}, shutting down...`);
-  clearInterval(retryTimer);
+  isShuttingDown = true;
+  if (retryTimer) clearTimeout(retryTimer);
   server.close(async () => {
     try {
       await pool.end();
