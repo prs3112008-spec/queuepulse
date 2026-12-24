@@ -5,7 +5,21 @@ import helmet from "helmet";
 import { z } from "zod";
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
-import { createAuth, generateApiKey, type AuthedRequest } from "./auth.js";
+import {
+  createAuth,
+  generateApiKey,
+  verifySourceApiKey,
+  type AuthedRequest,
+} from "./auth.js";
+import {
+  decryptEndpointSecret,
+  encryptEndpointSecret,
+  generateSigningSecret,
+  redactIncomingHeaders,
+  redactPayload,
+  safeEqualString,
+  validateWebhookTargetUrl,
+} from "./security.js";
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
@@ -16,6 +30,7 @@ const envSchema = z.object({
   ADMIN_PASSWORD: z.string().min(8, "ADMIN_PASSWORD must be at least 8 characters"),
   SESSION_SECRET: z.string().min(16, "SESSION_SECRET must be at least 16 characters"),
   DEMO_MODE_ENABLED: z.enum(["true", "false"]).default("true"),
+  INTERNAL_INGEST_SECRET: z.string().optional(),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);
@@ -29,11 +44,16 @@ if (!parsedEnv.success) {
 
 const app = express();
 const port = parsedEnv.data.PORT;
+const sessionSecret = parsedEnv.data.SESSION_SECRET;
+const internalIngestSecret = parsedEnv.data.INTERNAL_INGEST_SECRET?.trim() ?? "";
 const auth = createAuth({
   adminPassword: parsedEnv.data.ADMIN_PASSWORD,
-  sessionSecret: parsedEnv.data.SESSION_SECRET,
+  sessionSecret,
   demoModeEnabled: parsedEnv.data.DEMO_MODE_ENABLED === "true",
 });
+
+const SOURCE_SLUG_RE = /^[a-z0-9-]{2,64}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
@@ -53,7 +73,15 @@ app.use(
     },
   })
 );
-app.use(express.json({ limit: "256kb" }));
+const standardJson = express.json({ limit: "256kb" });
+const ingestJson = express.json({ limit: "1mb" });
+app.use((req, res, next) => {
+  if (req.path.startsWith("/internal/ingest/")) {
+    ingestJson(req, res, next);
+    return;
+  }
+  standardJson(req, res, next);
+});
 const DEFAULT_ALLOWED_ORIGINS = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
@@ -108,6 +136,7 @@ function createRateLimiter(maxRequests: number, windowMs: number) {
 
 const mutationLimiter = createRateLimiter(30, 60_000);
 const authLimiter = createRateLimiter(10, 15 * 60_000);
+const ingestLimiter = createRateLimiter(300, 60_000);
 
 let deliveriesAttempted = 0;
 let deliveriesSucceeded = 0;
@@ -124,12 +153,13 @@ async function performDeliveryAttempt(params: {
   payloadStr: string;
   attemptNo: number;
   maxAttempts: number;
+  signingSecret?: string | null;
 }) {
   const { deliveryId, targetUrl, payloadStr, attemptNo, maxAttempts } = params;
   const ts = Math.floor(Date.now() / 1000).toString();
-  const ephemeralSecret = crypto.randomBytes(24).toString("base64");
+  const signingKey = params.signingSecret || crypto.randomBytes(24).toString("base64");
   const sig = crypto
-    .createHmac("sha256", ephemeralSecret)
+    .createHmac("sha256", signingKey)
     .update(`${deliveryId}.${ts}.${payloadStr}`)
     .digest("hex");
 
@@ -149,6 +179,8 @@ async function performDeliveryAttempt(params: {
         "x-queuepulse-attempt": String(attemptNo),
       },
       body: payloadStr,
+      signal: AbortSignal.timeout(10_000),
+      redirect: "manual",
     });
     httpStatus = resp.status;
     if (!resp.ok) {
@@ -214,32 +246,77 @@ async function processDueRetries(): Promise<number> {
   if (isPolling) return 0;
   isPolling = true;
   try {
-    const due = await pool.query(`
-      SELECT
-        e.delivery_id,
-        e.payload_redacted,
-        e.attempt_count,
-        e.max_attempts,
-        ep.url AS target_url
-      FROM webhook_events e
-      JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
-      WHERE e.status = 'retrying'
-        AND e.next_retry_at IS NOT NULL
-        AND e.next_retry_at <= NOW()
-      ORDER BY e.next_retry_at ASC
-      LIMIT 10
+    const claimed = await pool.query(`
+      WITH claimed AS (
+        SELECT e.delivery_id
+        FROM webhook_events e
+        JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+        WHERE e.status IN ('pending', 'retrying')
+          AND ep.is_active = TRUE
+          AND e.next_retry_at IS NOT NULL
+          AND e.next_retry_at <= NOW()
+        ORDER BY e.next_retry_at ASC
+        LIMIT 10
+        FOR UPDATE OF e SKIP LOCKED
+      )
+      UPDATE webhook_events w
+      SET status = 'processing'
+      FROM claimed c
+      WHERE w.delivery_id = c.delivery_id
+      RETURNING w.delivery_id
     `);
+    if (claimed.rows.length === 0) return 0;
+
+    const ids = claimed.rows.map((r) => String(r.delivery_id));
+    const due = await pool.query(
+      `SELECT
+         e.delivery_id,
+         e.payload_redacted,
+         e.attempt_count,
+         e.max_attempts,
+         ep.url AS target_url,
+         es.secret_enc
+       FROM webhook_events e
+       JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+       LEFT JOIN LATERAL (
+         SELECT secret_enc
+         FROM endpoint_secrets
+         WHERE endpoint_id = ep.id
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY is_primary DESC, version DESC
+         LIMIT 1
+       ) es ON TRUE
+       WHERE e.delivery_id = ANY($1::uuid[])`,
+      [ids]
+    );
 
     for (const row of due.rows) {
-      const nextAttempt = Number(row.attempt_count) + 1;
-      console.log(`[retry-worker] retrying ${row.delivery_id} (attempt ${nextAttempt}/${row.max_attempts})`);
-      await performDeliveryAttempt({
-        deliveryId: row.delivery_id,
-        targetUrl: row.target_url,
-        payloadStr: JSON.stringify(row.payload_redacted),
-        attemptNo: nextAttempt,
-        maxAttempts: Number(row.max_attempts),
-      });
+      try {
+        const nextAttempt = Number(row.attempt_count) + 1;
+        const signingSecret =
+          typeof row.secret_enc === "string"
+            ? decryptEndpointSecret(row.secret_enc, sessionSecret)
+            : null;
+        console.log(`[retry-worker] delivering ${row.delivery_id} (attempt ${nextAttempt}/${row.max_attempts})`);
+        await performDeliveryAttempt({
+          deliveryId: row.delivery_id,
+          targetUrl: row.target_url,
+          payloadStr: JSON.stringify(row.payload_redacted),
+          attemptNo: nextAttempt,
+          maxAttempts: Number(row.max_attempts),
+          signingSecret,
+        });
+      } catch (rowErr) {
+        console.error(`[retry-worker] row error ${row.delivery_id}:`, rowErr instanceof Error ? rowErr.message : rowErr);
+        await pool.query(
+          `UPDATE webhook_events
+           SET status = 'retrying',
+               last_error = $2,
+               next_retry_at = NOW() + interval '10 seconds'
+           WHERE delivery_id = $1`,
+          [row.delivery_id, "Internal worker error"]
+        );
+      }
     }
     return due.rows.length;
   } catch (err) {
@@ -399,11 +476,29 @@ app.post("/internal/mock-fail", (req: Request, res: Response) => {
 app.post("/internal/test-enqueue", auth.requireAuth, auth.requireAdmin, mutationLimiter, async (req: Request, res: Response) => {
   try {
     const simulateFailure = Boolean(req.body?.fail);
-    const maxAttempts = Number.isInteger(req.body?.maxAttempts) ? req.body.maxAttempts : (simulateFailure ? 3 : 5);
-    const targetUrl =
-      typeof req.body?.targetUrl === "string" && req.body.targetUrl.length > 0
-        ? req.body.targetUrl
-        : `http://127.0.0.1:${port}/internal/${simulateFailure ? "mock-fail" : "mock-receiver"}`;
+    let maxAttempts = simulateFailure ? 3 : 5;
+    if (req.body?.maxAttempts !== undefined) {
+      const candidate = Number(req.body.maxAttempts);
+      if (!Number.isInteger(candidate) || candidate < 1 || candidate > 10) {
+        res.status(400).json({ error: "maxAttempts must be an integer between 1 and 10" });
+        return;
+      }
+      maxAttempts = candidate;
+    }
+
+    let targetUrl = `http://127.0.0.1:${port}/internal/${simulateFailure ? "mock-fail" : "mock-receiver"}`;
+    if (req.body?.targetUrl !== undefined && req.body.targetUrl !== "") {
+      if (typeof req.body.targetUrl !== "string") {
+        res.status(400).json({ error: "targetUrl must be a string" });
+        return;
+      }
+      const check = await validateWebhookTargetUrl(req.body.targetUrl);
+      if (!check.ok) {
+        res.status(400).json({ error: check.reason });
+        return;
+      }
+      targetUrl = check.normalizedUrl;
+    }
 
     const payload = req.body?.payload ?? {
       event: simulateFailure ? "payment.failed_demo" : "order.created",
@@ -567,15 +662,28 @@ app.get("/api/deliveries/:deliveryId", auth.requireAuth, async (req: Request, re
 app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdmin, mutationLimiter, async (req: Request, res: Response) => {
   try {
     const { deliveryId } = req.params;
+    if (!UUID_RE.test(deliveryId)) {
+      res.status(400).json({ error: "Invalid deliveryId" });
+      return;
+    }
     const evRes = await pool.query(
       `SELECT
         e.delivery_id,
         e.payload_redacted,
         e.attempt_count,
         e.max_attempts,
-        ep.url AS target_url
+        ep.url AS target_url,
+        es.secret_enc
       FROM webhook_events e
       JOIN webhook_endpoints ep ON ep.id = e.endpoint_id
+      LEFT JOIN LATERAL (
+        SELECT secret_enc
+        FROM endpoint_secrets
+        WHERE endpoint_id = ep.id
+          AND (expires_at IS NULL OR expires_at > NOW())
+        ORDER BY is_primary DESC, version DESC
+        LIMIT 1
+      ) es ON TRUE
       WHERE e.delivery_id = $1`,
       [deliveryId]
     );
@@ -587,6 +695,10 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
     const row = evRes.rows[0];
     const nextAttempt = Number(row.attempt_count) + 1;
     const newMaxAttempts = Math.max(Number(row.max_attempts), nextAttempt);
+    const signingSecret =
+      typeof row.secret_enc === "string"
+        ? decryptEndpointSecret(row.secret_enc, sessionSecret)
+        : null;
 
     await pool.query(
       `UPDATE webhook_events
@@ -601,6 +713,7 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
       payloadStr: JSON.stringify(row.payload_redacted),
       attemptNo: nextAttempt,
       maxAttempts: newMaxAttempts,
+      signingSecret,
     });
 
     if (outcome.status === "retrying") wakeRetryWorker();
@@ -630,6 +743,345 @@ app.get("/metrics", (_req: Request, res: Response) => {
   ];
   res.setHeader("Content-Type", "text/plain; version=0.0.4");
   res.status(200).send(lines.join("\n") + "\n");
+});
+
+const createEndpointSchema = z.object({
+  sourceSlug: z.string().regex(SOURCE_SLUG_RE, "Invalid sourceSlug (use lowercase letters, numbers, hyphens)"),
+  sourceName: z.string().min(2).max(80).optional(),
+  url: z.string().min(1, "url is required").max(2048),
+  redactionPaths: z.array(z.string().min(1).max(128)).max(20).optional(),
+});
+
+const endpointStatusSchema = z.object({
+  isActive: z.boolean(),
+});
+
+app.get("/api/sources", auth.requireAuth, async (_req: Request, res: Response) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        s.id,
+        s.tenant_id,
+        s.name,
+        s.slug,
+        s.is_active,
+        s.redaction_paths,
+        s.created_at,
+        s.updated_at,
+        COALESCE(
+          json_agg(
+            json_build_object(
+              'id', ep.id,
+              'url', ep.url,
+              'is_active', ep.is_active,
+              'delivery_mode', ep.delivery_mode,
+              'circuit_state', ep.circuit_state,
+              'consecutive_fails', ep.consecutive_fails,
+              'paused_reason', ep.paused_reason,
+              'created_at', ep.created_at,
+              'updated_at', ep.updated_at
+            )
+            ORDER BY ep.created_at DESC
+          ) FILTER (WHERE ep.id IS NOT NULL),
+          '[]'::json
+        ) AS endpoints
+      FROM sources s
+      LEFT JOIN webhook_endpoints ep ON ep.source_id = s.id
+      GROUP BY s.id
+      ORDER BY s.created_at DESC
+    `);
+    res.status(200).json({ sources: result.rows });
+  } catch (err) {
+    console.error("[api/sources] error:", err instanceof Error ? err.message : err);
+    res.status(500).json({ error: "Failed to load sources" });
+  }
+});
+
+app.post(
+  "/api/endpoints",
+  auth.requireAuth,
+  auth.requireAdmin,
+  mutationLimiter,
+  async (req: Request, res: Response) => {
+    const parsed = createEndpointSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join(", "),
+      });
+      return;
+    }
+
+    const { sourceSlug, sourceName, url, redactionPaths } = parsed.data;
+    const urlCheck = await validateWebhookTargetUrl(url);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: urlCheck.reason });
+      return;
+    }
+
+    try {
+      const srcRes = await pool.query(
+        `INSERT INTO sources (tenant_id, name, slug, redaction_paths)
+         VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT (slug) DO UPDATE
+           SET name = COALESCE($5, sources.name),
+               redaction_paths = COALESCE($6::jsonb, sources.redaction_paths),
+               updated_at = NOW()
+         RETURNING id`,
+        [
+          "tenant_dev",
+          sourceName ?? sourceSlug,
+          sourceSlug,
+          JSON.stringify(redactionPaths ?? []),
+          sourceName ?? null,
+          redactionPaths ? JSON.stringify(redactionPaths) : null,
+        ]
+      );
+      const sourceId = String(srcRes.rows[0].id);
+
+      const epRes = await pool.query(
+        `INSERT INTO webhook_endpoints (tenant_id, source_id, url)
+         VALUES ($1, $2, $3)
+         RETURNING id, url`,
+        ["tenant_dev", sourceId, urlCheck.normalizedUrl]
+      );
+      const endpointId = String(epRes.rows[0].id);
+
+      const signingSecret = generateSigningSecret();
+      const secretEnc = encryptEndpointSecret(signingSecret, sessionSecret);
+      await pool.query(
+        `INSERT INTO endpoint_secrets (endpoint_id, secret_enc, version, is_primary)
+         VALUES ($1, $2, 1, true)`,
+        [endpointId, secretEnc]
+      );
+
+      res.status(201).json({
+        endpointId,
+        sourceId,
+        sourceSlug,
+        url: String(epRes.rows[0].url),
+        signingSecret,
+        note: "Store this signingSecret now; it is encrypted at rest and will not be shown again.",
+      });
+    } catch (err) {
+      console.error("[api/endpoints] error:", err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Failed to create endpoint" });
+    }
+  }
+);
+
+app.post(
+  "/api/endpoints/:endpointId/status",
+  auth.requireAuth,
+  auth.requireAdmin,
+  mutationLimiter,
+  async (req: Request, res: Response) => {
+    const { endpointId } = req.params;
+    if (!UUID_RE.test(endpointId)) {
+      res.status(400).json({ error: "Invalid endpointId" });
+      return;
+    }
+    const parsed = endpointStatusSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: "isActive boolean is required" });
+      return;
+    }
+    try {
+      const updated = await pool.query(
+        `UPDATE webhook_endpoints
+         SET is_active = $2,
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING id, is_active`,
+        [endpointId, parsed.data.isActive]
+      );
+      if (updated.rows.length === 0) {
+        res.status(404).json({ error: "Endpoint not found" });
+        return;
+      }
+      res.status(200).json({
+        endpointId: String(updated.rows[0].id),
+        isActive: Boolean(updated.rows[0].is_active),
+      });
+    } catch (err) {
+      console.error("[api/endpoints/:id/status] error:", err instanceof Error ? err.message : err);
+      res.status(500).json({ error: "Failed to update endpoint status" });
+    }
+  }
+);
+
+app.post("/internal/ingest/:sourceSlug", ingestLimiter, async (req: Request, res: Response) => {
+  if (!internalIngestSecret || internalIngestSecret.length < 16) {
+    res.status(503).json({ error: "Ingestion secret not configured" });
+    return;
+  }
+
+  const presentedSecret = req.header("x-queuepulse-internal-secret") ?? "";
+  if (!presentedSecret || !safeEqualString(presentedSecret, internalIngestSecret)) {
+    res.status(401).type("text/plain").send("Unauthorized");
+    return;
+  }
+
+  const { sourceSlug } = req.params;
+  if (!SOURCE_SLUG_RE.test(sourceSlug)) {
+    res.status(404).json({ error: "Source not found" });
+    return;
+  }
+
+  const authMethod = (req.header("x-queuepulse-auth-method") ?? "").trim();
+  let sourceRow: { id: string; redaction_paths: unknown };
+
+  try {
+    if (authMethod === "api_key") {
+      const apiKey = (req.header("x-api-key") ?? "").trim();
+      const verified = await verifySourceApiKey(apiKey);
+      if (!verified) {
+        res.status(401).type("text/plain").send("Unauthorized");
+        return;
+      }
+      const srcRes = await pool.query(
+        `SELECT id, redaction_paths
+         FROM sources
+         WHERE slug = $1 AND is_active = TRUE
+         LIMIT 1`,
+        [sourceSlug]
+      );
+      if (srcRes.rows.length === 0 || String(srcRes.rows[0].id) !== verified.sourceId) {
+        res.status(401).type("text/plain").send("Unauthorized");
+        return;
+      }
+      sourceRow = { id: String(srcRes.rows[0].id), redaction_paths: srcRes.rows[0].redaction_paths };
+    } else if (authMethod === "hmac") {
+      const srcRes = await pool.query(
+        `SELECT id, redaction_paths
+         FROM sources
+         WHERE slug = $1 AND is_active = TRUE
+         LIMIT 1`,
+        [sourceSlug]
+      );
+      if (srcRes.rows.length === 0) {
+        res.status(404).json({ error: "Source not found" });
+        return;
+      }
+      sourceRow = { id: String(srcRes.rows[0].id), redaction_paths: srcRes.rows[0].redaction_paths };
+    } else {
+      res.status(401).type("text/plain").send("Unauthorized");
+      return;
+    }
+
+    const body = req.body ?? {};
+    const bodyRec = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+    const idempotencyKey =
+      (req.header("idempotency-key") ?? "").trim() ||
+      (req.header("webhook-id") ?? "").trim() ||
+      `auto-${crypto.randomUUID()}`;
+    const eventId =
+      (req.header("webhook-id") ?? "").trim() ||
+      (typeof bodyRec.id === "string" && bodyRec.id.trim() ? bodyRec.id.trim().slice(0, 128) : "") ||
+      `evt_${crypto.randomBytes(6).toString("hex")}`;
+    const eventType =
+      (req.header("x-event-type") ?? "").trim().slice(0, 128) ||
+      (req.header("x-github-event") ?? "").trim().slice(0, 128) ||
+      (typeof bodyRec.type === "string" && bodyRec.type.trim() ? bodyRec.type.trim().slice(0, 128) : "") ||
+      (typeof bodyRec.event === "string" && bodyRec.event.trim() ? bodyRec.event.trim().slice(0, 128) : "") ||
+      "generic";
+
+    const payloadBytes = Buffer.byteLength(JSON.stringify(body), "utf8");
+    const headersRedacted = redactIncomingHeaders(req.headers);
+    const payloadRedacted = redactPayload(body, sourceRow.redaction_paths);
+    const payloadRedactedStr = JSON.stringify(payloadRedacted);
+    const headersRedactedStr = JSON.stringify(headersRedacted);
+
+    const endpointsRes = await pool.query(
+      `SELECT id, url
+       FROM webhook_endpoints
+       WHERE source_id = $1 AND is_active = TRUE
+       ORDER BY created_at ASC
+       LIMIT 20`,
+      [sourceRow.id]
+    );
+
+    if (endpointsRes.rows.length === 0) {
+      res.status(202).json({
+        accepted: true,
+        source: sourceSlug,
+        eventId,
+        deliveriesQueued: 0,
+        deliveryIds: [],
+        note: "No active endpoints registered for this source",
+      });
+      return;
+    }
+
+    const insertedIds: string[] = [];
+    for (const ep of endpointsRes.rows) {
+      const endpointId = String(ep.id);
+      const targetUrl = String(ep.url);
+      const insertRes = await pool.query(
+        `INSERT INTO webhook_events (
+          event_id, source_id, endpoint_id, event_type,
+          idempotency_key, payload_redacted, headers_redacted,
+          payload_bytes, status, attempt_count, max_attempts, next_retry_at
+        ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, 'pending', 0, 5, NOW())
+        ON CONFLICT (source_id, endpoint_id, idempotency_key) DO NOTHING
+        RETURNING delivery_id`,
+        [
+          eventId,
+          sourceRow.id,
+          endpointId,
+          eventType,
+          idempotencyKey,
+          payloadRedactedStr,
+          headersRedactedStr,
+          payloadBytes,
+        ]
+      );
+
+      if (insertRes.rows.length > 0) {
+        const deliveryId = String(insertRes.rows[0].delivery_id);
+        insertedIds.push(deliveryId);
+        if (redis) {
+          try {
+            await redis.lpush(
+              "queuepulse:deliveries",
+              JSON.stringify({ deliveryId, endpointId, targetUrl })
+            );
+          } catch (redisErr) {
+            console.error(
+              "[internal/ingest] redis lpush error:",
+              redisErr instanceof Error ? redisErr.message : redisErr
+            );
+          }
+        }
+      }
+    }
+
+    if (insertedIds.length === 0) {
+      res.status(200).json({
+        accepted: true,
+        duplicate: true,
+        source: sourceSlug,
+        eventId,
+        deliveryIds: [],
+      });
+      return;
+    }
+
+    setImmediate(() => {
+      void processDueRetries();
+    });
+    wakeRetryWorker();
+
+    res.status(202).json({
+      accepted: true,
+      source: sourceSlug,
+      eventId,
+      deliveriesQueued: insertedIds.length,
+      deliveryIds: insertedIds,
+    });
+  } catch (err) {
+    console.error("[internal/ingest] error:", err instanceof Error ? err.message : err);
+    res.status(500).json({ error: "Failed to ingest webhook" });
+  }
 });
 
 // Explicit catch-all 404 handler for unknown routes
