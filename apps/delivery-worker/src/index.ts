@@ -20,6 +20,14 @@ import {
 import { pool, checkDb } from "./db.js";
 import { redis, checkRedis } from "./redis.js";
 import { createEndpointRateLimiter } from "./rateLimiter.js";
+import { logger } from "./logger.js";
+import {
+  createMetricsRegistry,
+  emptyDbSnapshot,
+  verifyMetricsBearerToken,
+  EVENT_STATUSES,
+  CIRCUIT_STATES,
+} from "./metrics.js";
 import {
   createAuth,
   generateApiKey,
@@ -46,6 +54,7 @@ const envSchema = z.object({
   SESSION_SECRET: z.string().min(16, "SESSION_SECRET must be at least 16 characters"),
   DEMO_MODE_ENABLED: z.enum(["true", "false"]).default("true"),
   INTERNAL_INGEST_SECRET: z.string().optional(),
+  METRICS_AUTH_TOKEN: z.string().optional(),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);
@@ -61,6 +70,8 @@ const app = express();
 const port = parsedEnv.data.PORT;
 const sessionSecret = parsedEnv.data.SESSION_SECRET;
 const internalIngestSecret = parsedEnv.data.INTERNAL_INGEST_SECRET?.trim() ?? "";
+const metricsAuthToken = parsedEnv.data.METRICS_AUTH_TOKEN?.trim() ?? "";
+const metrics = createMetricsRegistry();
 const auth = createAuth({
   adminPassword: parsedEnv.data.ADMIN_PASSWORD,
   sessionSecret,
@@ -285,6 +296,7 @@ async function performDeliveryAttempt(params: {
     [deliveryId, attemptNo, httpStatus, latencyMs, errorMessage, outcome]
   );
 
+  let finalCircuitState: CircuitState = circuitSnapshot?.circuitState ?? "closed";
   if (endpointId && circuitSnapshot) {
     const transition = computeCircuitAfterDelivery(
       circuitSnapshot,
@@ -294,6 +306,7 @@ async function performDeliveryAttempt(params: {
     );
     if (transition.shouldUpdateDb) {
       const next = transition.next;
+      finalCircuitState = next.circuitState;
       await pool.query(
         `UPDATE webhook_endpoints
          SET circuit_state = $2,
@@ -314,8 +327,28 @@ async function performDeliveryAttempt(params: {
           next.lastErrorReason,
         ]
       );
+      if (next.circuitState !== circuitSnapshot.circuitState) {
+        metrics.recordCircuitTransition(circuitSnapshot.circuitState, next.circuitState);
+        logger.info("circuit_transition", {
+          endpointId,
+          fromState: circuitSnapshot.circuitState,
+          toState: next.circuitState,
+          reason: next.lastErrorReason ?? (ok ? "delivery_succeeded" : "status_change"),
+        });
+      }
     }
   }
+
+  metrics.recordDeliveryAttempt({ outcome, httpStatus, latencyMs });
+  logger.info("delivery_attempt", {
+    deliveryId,
+    endpointId,
+    attemptNo,
+    httpStatus,
+    outcome,
+    latencyMs,
+    circuitState: finalCircuitState,
+  });
 
   if (ok) {
     await pool.query(
@@ -367,6 +400,36 @@ async function performDeliveryAttempt(params: {
 }
 
 let isPolling = false;
+async function loadMetricsDbSnapshot() {
+  const snapshot = emptyDbSnapshot();
+  const [eventsRes, endpointsRes] = await Promise.all([
+    pool.query(`
+      SELECT status, COUNT(*)::int AS count
+      FROM webhook_events
+      WHERE status IN ('pending', 'retrying', 'delivered', 'dead_letter')
+      GROUP BY status
+    `),
+    pool.query(`
+      SELECT circuit_state, COUNT(*)::int AS count
+      FROM webhook_endpoints
+      WHERE circuit_state IN ('closed', 'open', 'half_open')
+      GROUP BY circuit_state
+    `),
+  ]);
+  for (const row of eventsRes.rows) {
+    const status = String(row.status);
+    if ((EVENT_STATUSES as readonly string[]).includes(status)) {
+      snapshot.eventsByStatus[status as (typeof EVENT_STATUSES)[number]] = Number(row.count ?? 0);
+    }
+  }
+  for (const row of endpointsRes.rows) {
+    const state = String(row.circuit_state);
+    if ((CIRCUIT_STATES as readonly string[]).includes(state)) {
+      snapshot.endpointsByCircuitState[state as (typeof CIRCUIT_STATES)[number]] = Number(row.count ?? 0);
+    }
+  }
+  return snapshot;
+}
 async function processDueRetries(): Promise<number> {
   if (isPolling) return 0;
   isPolling = true;
@@ -459,9 +522,17 @@ async function processDueRetries(): Promise<number> {
 
         const limitRpm = Number(row.rate_limit_rpm ?? DEFAULT_RATE_LIMIT_RPM);
         const rl = await endpointRateLimiter.checkEndpointRateLimit(endpointId, limitRpm);
+        metrics.recordRateLimitEvent(rl.backend, rl.allowed ? "allowed" : "limited");
         if (!rl.allowed) {
           const jitterMs = Math.floor(Math.random() * 1_000);
           const rescheduleAt = new Date(rl.retryAtMs + jitterMs);
+          logger.warn("rate_limit_deferred", {
+            endpointId,
+            deliveryId: String(row.delivery_id),
+            mode: rl.backend,
+            limitRpm,
+            retryAfterMs: rl.retryAfterMs,
+          });
           await pool.query(
             `INSERT INTO delivery_attempts (delivery_id, attempt_no, http_status, latency_ms, error_message, outcome)
              VALUES ($1, $2, NULL, 0, $3, 'rate_limited')`,
@@ -504,6 +575,13 @@ async function processDueRetries(): Promise<number> {
             );
             continue;
           }
+          metrics.recordCircuitTransition("open", "half_open");
+          logger.info("circuit_transition", {
+            endpointId,
+            fromState: "open",
+            toState: "half_open",
+            reason: "cooldown_elapsed_probe",
+          });
           snapshot = toCircuitSnapshot(probeRes.rows[0]);
           probedEndpoints.add(endpointId);
         }
@@ -964,8 +1042,16 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
     if (!force) {
       const limitRpm = Number(row.rate_limit_rpm ?? DEFAULT_RATE_LIMIT_RPM);
       const rl = await endpointRateLimiter.checkEndpointRateLimit(String(row.endpoint_id), limitRpm);
+      metrics.recordRateLimitEvent(rl.backend, rl.allowed ? "allowed" : "limited");
       if (!rl.allowed) {
         const retryAfterSec = Math.max(1, Math.ceil(rl.retryAfterMs / 1_000));
+        logger.warn("rate_limit_deferred", {
+          endpointId: String(row.endpoint_id),
+          deliveryId,
+          mode: rl.backend,
+          limitRpm,
+          retryAfterMs: rl.retryAfterMs,
+        });
         res.setHeader("Retry-After", String(retryAfterSec));
         res.status(429).json({
           error: `Endpoint rate limit exceeded (${limitRpm} req/min). Retry in ${retryAfterSec}s or pass force=true to bypass.`,
@@ -988,6 +1074,14 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
        WHERE delivery_id = $1`,
       [deliveryId, newMaxAttempts]
     );
+
+    logger.info("admin_action", {
+      action: "manual_replay",
+      deliveryId,
+      endpointId: String(row.endpoint_id),
+      force,
+      attemptNo: nextAttempt,
+    });
 
     const outcome = await performDeliveryAttempt({
       deliveryId: row.delivery_id,
@@ -1014,20 +1108,24 @@ app.post("/api/deliveries/:deliveryId/replay", auth.requireAuth, auth.requireAdm
   }
 });
 
-app.get("/metrics", (_req: Request, res: Response) => {
-  const lines = [
-    "# HELP queuepulse_deliveries_attempted_total Total webhook delivery attempts",
-    "# TYPE queuepulse_deliveries_attempted_total counter",
-    `queuepulse_deliveries_attempted_total ${deliveriesAttempted}`,
-    "# HELP queuepulse_deliveries_succeeded_total Total successful webhook deliveries",
-    "# TYPE queuepulse_deliveries_succeeded_total counter",
-    `queuepulse_deliveries_succeeded_total ${deliveriesSucceeded}`,
-    "# HELP queuepulse_deliveries_failed_total Total failed webhook deliveries",
-    "# TYPE queuepulse_deliveries_failed_total counter",
-    `queuepulse_deliveries_failed_total ${deliveriesFailed}`,
-  ];
-  res.setHeader("Content-Type", "text/plain; version=0.0.4");
-  res.status(200).send(lines.join("\n") + "\n");
+app.get("/metrics", async (req: Request, res: Response) => {
+  if (!metricsAuthToken) {
+    res.status(503).json({ error: "Metrics endpoint not configured" });
+    return;
+  }
+  if (!verifyMetricsBearerToken(req.header("authorization"), metricsAuthToken)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  await metrics.refreshDbSnapshotIfStale(loadMetricsDbSnapshot);
+  res.setHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.status(200).send(
+    metrics.render({
+      rateLimiterMode: endpointRateLimiter.mode,
+      uptimeSeconds: process.uptime(),
+    })
+  );
 });
 
 const createEndpointSchema = z.object({
@@ -1161,6 +1259,11 @@ app.patch(
         res.status(404).json({ error: "Endpoint not found" });
         return;
       }
+      logger.info("admin_action", {
+        action: "update_rate_limit",
+        endpointId: String(updated.rows[0].id),
+        rateLimitRpm: Number(updated.rows[0].rate_limit_rpm),
+      });
       res.status(200).json({
         ok: true,
         endpointId: String(updated.rows[0].id),
@@ -1185,6 +1288,16 @@ app.post(
       return;
     }
     try {
+      const prevRes = await pool.query(
+        `SELECT circuit_state FROM webhook_endpoints WHERE id = $1`,
+        [endpointId]
+      );
+      if (prevRes.rows.length === 0) {
+        res.status(404).json({ error: "Endpoint not found" });
+        return;
+      }
+      const prevState = String(prevRes.rows[0].circuit_state);
+
       const updated = await pool.query(
         `UPDATE webhook_endpoints
          SET circuit_state = 'closed',
@@ -1213,6 +1326,22 @@ app.post(
            AND status IN ('pending', 'retrying')`,
         [endpointId]
       );
+
+      if (prevState !== "closed") {
+        metrics.recordCircuitTransition(prevState, "closed");
+        logger.info("circuit_transition", {
+          endpointId,
+          fromState: prevState,
+          toState: "closed",
+          reason: "admin_reset_circuit",
+        });
+      }
+      logger.info("admin_action", {
+        action: "reset_circuit",
+        endpointId,
+        previousState: prevState,
+        eventsRescheduled: eventsRes.rowCount ?? 0,
+      });
 
       wakeRetryWorker();
       res.status(200).json({
@@ -1540,7 +1669,14 @@ function wakeRetryWorker() {
 }
 
 const server = app.listen(port, () => {
-  console.log(`[queuepulse-delivery-worker] listening on port ${port}`);
+  logger.info("worker_started", {
+    port,
+    rateLimiterMode: endpointRateLimiter.mode,
+    metricsConfigured: metricsAuthToken.length > 0,
+    upstashConfigured: Boolean(
+      parsedEnv.data.UPSTASH_REDIS_REST_URL && parsedEnv.data.UPSTASH_REDIS_REST_TOKEN
+    ),
+  });
   scheduleNextPoll(IDLE_DELAYS_MS[0]);
 });
 server.keepAliveTimeout = 120_000;
