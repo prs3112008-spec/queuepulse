@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check-and-build:
     runs-on: ubuntu-latest
@@ -19,7 +22,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: Install dependencies
@@ -28,13 +31,17 @@ jobs:
       - name: Build shared package
         run: pnpm --filter @queuepulse/shared build
 
+      - name: Run shared unit tests
+        run: pnpm --filter @queuepulse/shared test
+
+      - name: Run delivery-worker unit tests
+        run: pnpm --filter @queuepulse/delivery-worker test
+
       - name: Typecheck all packages
         run: pnpm -r typecheck
 
-      - name: Run unit tests
-        run: pnpm --filter @queuepulse/shared test --if-present
+      - name: Build delivery-worker
+        run: pnpm --filter @queuepulse/delivery-worker build
 
-      - name: Build dashboard & delivery-worker
-        run: |
-          pnpm --filter @queuepulse/dashboard build
-          pnpm --filter @queuepulse/delivery-worker build
+      - name: Build dashboard
+        run: pnpm --filter @queuepulse/dashboard build
